@@ -1088,7 +1088,10 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
         if (unit.pts_ns < -second || unit.pts_ns > max_timestamp || unit.dts_ns < -second ||
             unit.dts_ns > max_timestamp || unit.duration_ns < 0 || unit.duration_ns > second)
             return timestamp_error(video, "out-of-range");
-        if (unit.pts_ns < unit.dts_ns - second || unit.pts_ns > unit.dts_ns + second)
+        // A bounded B-frame reorder can span multiple seconds on very slow
+        // fMP4 tracks. Use the validated sample duration for that case.
+        const auto composition_limit=mp4 && video?std::max(second,4*unit.duration_ns):second;
+        if (unit.pts_ns < unit.dts_ns - composition_limit || unit.pts_ns > unit.dts_ns + composition_limit)
             return timestamp_error(true, "composition-offset");
         if (unit.data.size() > max_segment_bytes - segment.bytes) return DirectError::StreamLimit;
         segment.bytes += unit.data.size();

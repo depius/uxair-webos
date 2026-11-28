@@ -371,17 +371,17 @@ void Receiver::adjust_audio_delay(int delta) {
         if(ok)rename((path+".tmp").c_str(),path.c_str());
     }
 }
-void Receiver::disconnect(bool raop_only) {
-    begin_close();
-    if(raop) {
 #ifdef UXAIR_DIRECT_BUILD
-        if(raop_only) uxair_remove_raop_connections(raop);
-        else
+void Receiver::disconnect(bool raop_only) {
 #else
-        (void)raop_only;
+void Receiver::disconnect() {
 #endif
-            raop_remove_known_connections(raop);
-    }
+    begin_close();
+#ifdef UXAIR_DIRECT_BUILD
+    if(raop && raop_only) uxair_remove_raop_connections(raop);
+    else
+#endif
+    if(raop) raop_remove_known_connections(raop);
     clear(); has_audio=false;mirror=false;paused=false;audio_flush=false;last_audio_arrival=0;incoming_video_codec=0;
     audio_using_screen=false;audio_is_media=false;audio_samples_per_frame=audio_format=0;
     {std::lock_guard<std::mutex> l(meta_mutex);const uint64_t g=meta.generation+1,c=meta.cover_generation+1;meta=NowPlaying();meta.generation=g;meta.cover_generation=c;}

@@ -55,7 +55,11 @@ struct Receiver {
     ~Receiver();
     bool start(const std::string& directory, const Settings& settings);
     void stop();
+#ifdef UXAIR_DIRECT_BUILD
     void disconnect(bool raop_only=false);
+#else
+    void disconnect();
+#endif
     void begin_close();
     void request_reset(ResetOrigin origin,int reason);
     void request_reset(ResetOrigin origin,int reason,unsigned epoch);
