@@ -153,7 +153,8 @@ func TestNativeEncryptedDispatcher(t *testing.T) {
 	event := func(p *peer, state string) {
 		readEvent(p, state)
 		if state == "loading" {
-			p.write(p.seal("HTTP/1.1 200 OK\r\nX-Apple-Ses"))
+			p.write(p.seal("HTT"))
+			p.write(p.seal("P/1.1 200 OK\r\nX-Apple-Ses"))
 			time.Sleep(75 * time.Millisecond)
 			p.write(p.seal("sion-ID: " + testSession + "\r\n\r\n"))
 		} else {
@@ -257,6 +258,23 @@ func TestNativeEncryptedDispatcher(t *testing.T) {
 	reversePeer.upgrade()
 	writeQuery(reversePeer, reverse, 101)
 	readEvent(reversePeer, "playing")
+	reversePeer.write(reversePeer.seal("HTTP/1.1 INVALID\r\n\r\n"))
+	requireClosed(reversePeer)
+	reversePeer = makePeer()
+	reversePeer.upgrade()
+	writeQuery(reversePeer, reverse, 101)
+	readEvent(reversePeer, "playing")
+	var split strings.Builder
+	split.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n")
+	for i := 0; i < 9; i++ {
+		fmt.Fprintf(&split, "X-Unit-%d: %s\r\n", i, strings.Repeat("a", 510))
+	}
+	split.WriteString("\r\n")
+	var fragmented []byte
+	for _, b := range split.String() {
+		fragmented = append(fragmented, reversePeer.seal(string(b))...)
+	}
+	reversePeer.write(fragmented)
 	ack := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
 	reversePeer.write(reversePeer.seal(ack + ack))
 	// A second, fragmented idle reply must drain before the next event.
@@ -304,11 +322,19 @@ func TestNativeEncryptedDispatcher(t *testing.T) {
 	rebound.upgrade()
 	a.socket.Close()
 	time.Sleep(150 * time.Millisecond)
-	writeQuery(rebound, query, 200)
+	writeQuery(rebound, "POST /rate?value=7 HTTP/1.1\r\n\r\n", 400)
+	writeQuery(rebound, "POST /rate?value=0 HTTP/1.1\r\n\r\n", 200)
 	a = rebound
+	step("a")
+	event(reversePeer, "paused")
+	writeQuery(a, "POST /rate?value=1 HTTP/1.1\r\n\r\n", 200)
+	step("r")
+	event(reversePeer, "playing")
 	writeQuery(a, playRequest, 200)
 	item, err := hex.DecodeString("62706c6973743030d1010254757569645f10107068617365332d746573742d6974656d080b100000000000000101000000000000000300000000000000000000000000000023")
 	must(t, err)
+	writeQuery(a, plistRequest("POST", "/scrub?position=3", item), 200)
+	writeQuery(a, plistRequest("POST", "/scrub?position=4", item), 200)
 	writeQuery(a, plistRequest("POST", "/scrub?position=4", item), 200)
 	step("s")
 	if body := writeQuery(a, "GET /scrub HTTP/1.1\r\n\r\n", 200); !bytes.Contains(body, []byte("position: 4")) {
@@ -317,6 +343,7 @@ func TestNativeEncryptedDispatcher(t *testing.T) {
 	b = makePeer()
 	b.upgrade()
 	nextItem := bytes.Replace(play, []byte("phase3-test-item"), []byte("phase3-next-item"), 1)
+	reversePeer.write(reversePeer.seal(ack))
 	writeQuery(b, plistRequest("POST", "/play", nextItem), 200)
 	event(reversePeer, "loading")
 	writeQuery(a, "POST /stop HTTP/1.1\r\n\r\n", 409)
@@ -422,6 +449,8 @@ func TestNativeEncryptedDispatcher(t *testing.T) {
 		step("w")
 		if playing {
 			event(observer, "stopped")
+			truncated := observer.seal(ack)
+			observer.write(truncated[:len(truncated)-1])
 			observer.socket.Close()
 		}
 	}
@@ -455,8 +484,9 @@ func TestNativeEncryptedDispatcher(t *testing.T) {
 		"reason=record-authentication", "reason=encrypted-http-framing",
 		"ack=accepted fragmented=1", "ack=rejected reason=body-not-empty",
 		"ack=ignored reason=no-event-outstanding", "stage=play-handoff-expired",
-		"admitted=6 ", "reverse_upgrades=3", "encrypted_active=0",
-		"transport-closed role=play", "stop-class=sender-disconnect", "stage=play-handoff-rebound",
+		"admitted=6 ", "reverse_upgrades=4", "encrypted_active=0",
+		"transport-closed role=play", "stop-class=sender-disconnect", "request=pause",
+		"reason=truncated-record", "parser=HPE_INVALID_STATUS",
 		"reason=stale-play-connection", "stage=replace-requested", "outstanding=0",
 		"stop-class=sender-remove", "action=playlistRemove status=409", "property=isInterestedInDateRange status=200",
 		"reservation=transport-reserved", "transition=release-idle",

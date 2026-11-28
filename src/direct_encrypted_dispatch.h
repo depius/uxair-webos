@@ -187,9 +187,11 @@ int uxair_video_cipher_service(void *opaque,int fd) {
 
 static int uxair_reverse_ack_rejected(const raop_conn_t *conn, const char *reason) {
     const uxair_crypto_t *crypto=&conn->video_crypto;
-    fprintf(stderr,"[reverse-channel] conn=%u ack=rejected reason=%s event=%u generation=%llu outstanding=%d\n",
-            conn->wire_id,reason,crypto->reverse_sequence,(unsigned long long)crypto->reverse_generation,
-            crypto->reverse_ack_ms!=0);
+    const char *parser=crypto->request ? http_request_get_error_name(crypto->request) : NULL;
+    fprintf(stderr,"[reverse-channel] conn=%u ack=rejected reason=%s event=%u generation=%llu outstanding=%d "
+            "parser=%s prefix-bytes=%zu record=%u\n",conn->wire_id,reason,crypto->reverse_sequence,
+            (unsigned long long)crypto->reverse_generation,crypto->reverse_ack_ms!=0,
+            parser?parser:"none",crypto->http_bytes,crypto->received);
     return -4;
 }
 

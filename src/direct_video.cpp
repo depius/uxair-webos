@@ -273,23 +273,27 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
     const bool play=method=="POST"&&target=="/play";
     const bool control=method=="POST"&&!play;
     const auto request_ms=direct_now_ms();
+    const bool handoff=command.encrypted && !play_connection_ && handoff_until_ms_>request_ms &&
+        !stop_queued_ && live_media(snapshot_.state);
+    const bool handoff_command=handoff && method=="POST" &&
+        (target=="/stop" || uxair_control_path(target.c_str(),"/rate") || uxair_control_path(target.c_str(),"/scrub"));
+    const auto adopt=[&](const char* path) {
+        if(!handoff || play_connection_) return;
+        play_connection_=token;
+        control_connection_=connection;
+        handoff_until_ms_=0;
+        if(lifecycle_records_++<64)
+            fprintf(stderr,"[direct-session] stage=play-handoff-rebound generation=%llu conn=%u request=%s\n",
+                    (unsigned long long)generation_,control_connection_,path);
+    };
     if (command.encrypted) {
         const auto retired=std::find(retired_play_connections_.begin(),retired_play_connections_.end(),token);
         if (retired!=retired_play_connections_.end() ||
-            (control && ((play_connection_ && token!=play_connection_) || handoff_until_ms_))) {
+            (control && ((play_connection_ && token!=play_connection_) || (handoff_until_ms_ && !handoff_command)))) {
             reply.status=409;reply.reason="stale-play-connection";return reply;
         }
-        // Safari can finish the HTTP exchange that carried Play and poll
-        // over another authenticated connection from the same session.
-        if(!play_connection_ && handoff_until_ms_>request_ms && !stop_queued_ &&
-           method=="GET" && target=="/playback-info" && live_media(snapshot_.state)) {
-            play_connection_=token;
-            control_connection_=connection;
-            handoff_until_ms_=0;
-            if(lifecycle_records_++<64)
-                fprintf(stderr,"[direct-session] stage=play-handoff-rebound generation=%llu conn=%u\n",
-                        (unsigned long long)generation_,control_connection_);
-        }
+        if(method=="GET" && body.empty() && (target=="/playback-info" || target=="/scrub"))
+            adopt(target=="/scrub"?"scrub-read":"playback-info");
     }
     last_request_ms_=request_ms;
     const bool native=snapshot_.backend!=DirectBackend::Bufferstream;
@@ -423,7 +427,8 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
         snapshot_.generation=generation_;
         event_locked(DirectState::Loading);
     } else if(method=="POST"&&target=="/stop") {
-        if(command.encrypted&&!play_connection_){reply.status=409;reply.reason="no-video-session";return reply;}
+        if(command.encrypted&&!play_connection_&&!handoff_command){reply.status=409;reply.reason="no-video-session";return reply;}
+        if(handoff_command&&!body.empty()) return reply;
     }
     else if(method=="POST"&&target.compare(0,6,"/rate?")==0){
         double rate=0;
@@ -483,9 +488,13 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
         reply.status=409;reply.reason="no-video-session";return reply;
     }
     if(command.kind==DirectCommandKind::Stop) {
+        if(handoff_command) adopt("stop");
+        last_sender_command_=command.origin==DirectOrigin::SenderRemove?"remove":"stop";
         stop_locked(command.origin);
         reply.status=200;return reply;
     }
+    const char* accepted=command.kind==DirectCommandKind::Seek?"scrub":
+        command.kind==DirectCommandKind::Pause?"pause":command.kind==DirectCommandKind::Resume?"resume":"play";
     // Before the UI owns the Play, apply the latest rate and position directly
     // to it. No decoder or fetch generation has been opened yet.
     if (command.encrypted && command.kind!=DirectCommandKind::Play) {
@@ -495,7 +504,16 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
                 startup.position=command.position;
                 startup.position_seconds=true;
             } else startup.start_paused=command.kind==DirectCommandKind::Pause;
+            if(handoff_command) adopt(accepted);
+            last_sender_command_=accepted;
             reply.status=200;reply.reason="startup-control";return reply;
+        }
+        if (command.kind==DirectCommandKind::Seek && !commands_.empty() &&
+            commands_.back().kind==DirectCommandKind::Seek && commands_.back().generation==command.generation) {
+            commands_.back()=command;
+            if(handoff_command) adopt(accepted);
+            last_sender_command_=accepted;
+            reply.status=200;reply.reason="seek-coalesced";return reply;
         }
         if (!snapshot_.frame_observed) {
             const auto same_control=[&](const DirectCommand& pending) {
@@ -507,6 +525,8 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
         }
     }
     if(commands_.size()>=8){reply.status=503;return reply;}
+    if(handoff_command) adopt(accepted);
+    last_sender_command_=accepted;
     if(command.kind==DirectCommandKind::Play)
         fprintf(stderr,"[direct-session] stage=admitted generation=%llu authenticated=%d initial-rate=%d\n",
                 (unsigned long long)command.generation,int(command.encrypted),int(!command.start_paused));
@@ -706,9 +726,10 @@ void DirectSession::connection_lost(uintptr_t token,bool reverse_failure) {
     }
     if(lifecycle_records_++<64)
         fprintf(stderr,"[direct-session] stage=transport-closed role=play generation=%llu conn=%u reverse-attached=%d "
-                "state=%s position=%.3f duration=%.3f stop-pending=%d\n",
+                "decoder=%llu state=%s position=%.3f duration=%.3f stop-pending=%d last-command=%s\n",
                 (unsigned long long)generation_,control_connection_,int(encrypted_reverse_!=0),
-                direct_state_name(snapshot_.state),snapshot_.position,snapshot_.duration,int(stop_queued_));
+                (unsigned long long)snapshot_.decoder_generation,direct_state_name(snapshot_.state),
+                snapshot_.position,snapshot_.duration,int(stop_queued_),last_sender_command_);
     play_connection_=0;
     if(stop_queued_) return; // A subsequent FIN cannot relabel an explicit Stop.
     if(!legacy && encrypted_reverse_ && live_media(snapshot_.state)) {

@@ -1,5 +1,6 @@
 """Generate clear HLS and exercise real HTTP, FFmpeg and simulated BUFFERSTREAM."""
 from collections import Counter
+from fractions import Fraction
 import functools
 import hashlib
 import http.server
@@ -47,7 +48,7 @@ def generate(directory, rate, seconds, video=True, split_tracks=False, silent_10
         if codec in ('hevc', 'cra', 'main10'):
             open_gop = int(codec == 'cra')
             command += ['-c:v', 'libx265', '-preset', 'ultrafast', '-tag:v', 'hvc1',
-                        '-x265-params', f'log-level=error:pools=none:frame-threads=1:keyint={2*fps}:min-keyint={2*fps}:scenecut=0:open-gop={open_gop}:bframes=2',
+                        '-x265-params', f'log-level=error:pools=none:frame-threads=1:keyint={round(2*Fraction(fps))}:min-keyint={round(2*Fraction(fps))}:scenecut=0:open-gop={open_gop}:bframes=2',
                         '-profile:v', 'main10' if codec == 'main10' else 'main',
                         '-pix_fmt', 'yuv420p10le' if codec == 'main10' else 'yuv420p']
         elif codec == 'av1':
@@ -92,6 +93,36 @@ def shift_video_tfdt(fragment, delta):
             struct.pack_into(fmt, data, pos+4, base+delta)
             return data
     raise AssertionError('fixture video tfdt missing')
+
+
+def repeat_last_video_sample(source, second_index=3):
+    first = (source / f'part{second_index-1}.m4s').read_bytes()
+    second = (source / f'part{second_index}.m4s').read_bytes()
+    init_data = (source / 'init.mp4').read_bytes()
+    probe = source / 'probe.mp4'
+    probe.write_bytes(init_data + first)
+    info = json.loads(subprocess.check_output([
+        'ffprobe', '-v', 'error', '-show_entries', 'packet=pos,size,pts,dts,duration', '-of', 'json', str(probe)]))
+    last = {key: int(value) for key, value in info['packets'][-1].items()}
+    pos = last['pos'] - len(init_data)
+    packet = first[pos:pos+last['size']]
+    assert len(packet) == last['size']
+    tfdt = second.index(b'tfdt') + 4
+    start = struct.unpack_from('>Q' if second[tfdt] else '>I', second, tfdt+4)[0]
+    seq = struct.unpack_from('>I', second, second.index(b'mfhd')+8)[0]
+
+    def box(kind, payload):
+        return struct.pack('>I4s', 8+len(payload), kind) + payload
+
+    def moof(offset):
+        header = box(b'tfhd', struct.pack('>II', 0x020000, 1))
+        time = box(b'tfdt', struct.pack('>IQ', 0x01000000, start-last['duration']))
+        run = box(b'trun', struct.pack('>IIIIIIi', 0x01000f01, 1, offset, last['duration'], len(packet),
+                                      0x01010000, last['pts']-last['dts']))
+        return box(b'moof', box(b'mfhd', struct.pack('>II', 0, seq-1)) + box(b'traf', header + time + run))
+
+    head = moof(len(moof(0))+8)
+    return head + box(b'mdat', packet) + second[second.index(b'moof')-4:]
 
 
 def aac_sample(root, profile, fixture, digest):
@@ -141,6 +172,11 @@ class FixtureServer(http.server.SimpleHTTPRequestHandler):
                 self.send_error(403)
                 return
             self.path = '/cookie-media.m3u8'
+        if url.path == '/av1-alias':
+            self.send_response(302)
+            self.send_header('Location', '/av1/media.m3u8')
+            self.end_headers()
+            return
         if url.path in ('/expired', '/unauthorized'):
             self.send_error(403 if url.path == '/expired' else 401)
             return
@@ -188,6 +224,9 @@ with tempfile.TemporaryDirectory(prefix='uxair-fmp4-') as folder:
     generate(root / 'silent', 44100, 4, silent_1080p=True)
     generate(root / 'hevc', 44100, 8, codec='hevc')
     generate(root / 'cra', 44100, 8, codec='cra')
+    generate(root / 'hevc-24', 44100, 8, codec='hevc', fps=24)
+    generate(root / 'hevc-ntsc', 44100, 8, codec='hevc', fps='30000/1001')
+    generate(root / 'hevc-repeat', 44100, 8, codec='hevc', audio_codec='none')
     generate(root / 'signed-cts', 44100, 8, codec='hevc', signed_offsets=True)
     generate(root / 'sparse', 44100, 8, codec='hevc', fps=2, audio_codec='none')
     generate(root / 'long', 44100, 94, size='640x480')
@@ -322,6 +361,38 @@ with tempfile.TemporaryDirectory(prefix='uxair-fmp4-') as folder:
             body += entry(f'hevc/{filename}')
         playlist(name, body)
 
+    def ranked(uri, codec, geometry, fps=30, peak=1800000, average=1200000, video_range='SDR'):
+        return ('#EXT-X-STREAM-INF:' + f'BANDWIDTH={peak},AVERAGE-BANDWIDTH={average},'
+                f'RESOLUTION={geometry},FRAME-RATE={fps},VIDEO-RANGE={video_range}' +
+                (f',CODECS="{codec}"' if codec else '') + f'\n{uri}\n')
+
+    def master(name, *variants):
+        (root / (name + '.m3u8')).write_text('#EXTM3U\n' + ''.join(variants))
+
+    av1 = ranked('not-requested.m3u8', 'av01.0.05M.08,mp4a.40.2', '1920x1080')
+    h264 = ranked('clip/media.m3u8', avc + ',mp4a.40.2', '640x480')
+    hdr = ranked('not-requested-hdr.m3u8', 'hvc1.2.4.L150.B0,mp4a.40.2', '3840x2160', video_range='PQ')
+    master('phase46-avc', av1, hdr, av1.replace('not-requested', 'also-not-requested'),
+           ranked('not-requested-audio.m3u8', avc + ',mp4a.40.99', '1920x1080'), h264)
+    master('phase46-uhd', av1,
+           ranked('uhd/media.m3u8', 'hvc1.1.6.L150.B0,mp4a.40.2', '3840x2160', peak=4000000))
+    master('phase46-quality', av1, h264,
+           ranked('hevc-720/media.m3u8', hevc + ',mp4a.40.2', '1280x720'),
+           ranked('must-not-fetch-low-average.m3u8', hevc + ',mp4a.40.2', '1280x720', average=500000))
+    master('phase46-unknown', ranked('clip/media.m3u8', '', '640x480'))
+    master('phase46-exhausted', ranked('av1/media.m3u8', avc, '640x480'),
+           ranked('av1-alias', '', '640x480'))
+
+    for case, source_name, delta in (('overlap-33', 'hevc', -512), ('overlap-208', 'hevc-24', -2560)):
+        source = root / source_name
+        (source / 'overlap.m4s').write_bytes(shift_video_tfdt((source / 'part3.m4s').read_bytes(), delta))
+        playlist(case, init(f'{source_name}/init.mp4') +
+                 ''.join(entry(f'{source_name}/part{i}.m4s') for i in range(3)) + entry(f'{source_name}/overlap.m4s'))
+
+    source = root / 'hevc-repeat'
+    (source / 'repeat.m4s').write_bytes(repeat_last_video_sample(source))
+    (source / 'repeat.m3u8').write_text((source / 'media.m3u8').read_text().replace('part3.m4s','repeat.m4s'))
+
     prefix = b'unused!'
     init_bytes = (clip / 'init.mp4').read_bytes()
     packed = bytearray(prefix + init_bytes)
@@ -379,7 +450,7 @@ with tempfile.TemporaryDirectory(prefix='uxair-fmp4-') as folder:
         try:
             checked = subprocess.run(['build/tests/direct-bufferstream-test',
                                       f'http://{ip}:{server.server_port}', '--fmp4'],
-                                     timeout=145, cwd=ROOT, env=dict(os.environ, UXAIR_DIRECT_LAN=ip),
+                                     timeout=165, cwd=ROOT, env=dict(os.environ, UXAIR_DIRECT_LAN=ip),
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         finally:
             server.shutdown()
@@ -396,7 +467,11 @@ with tempfile.TemporaryDirectory(prefix='uxair-fmp4-') as folder:
                          r'first-pcm-bytes=[1-9]\d* .*timestamps=valid .*tracks=2', checked.stdout)
     assert re.search(r'aac-rate=44100 .*timestamps=valid .*fragments=2', checked.stdout)
     assert 'stage=manifest-cancelled' in checked.stdout and 'stage=replace-completed' in checked.stdout
-    assert re.search(r'video-codec-id=\d+ video-codec-name=av1', checked.stdout)
+    assert re.search(r'stage=variant-init .*codec=av1 reason=unsupported-video-codec', checked.stdout)
+    assert 'stage=variant-alias' in checked.stdout
+    assert 'action=drop-identical-video-sample' in checked.stdout
+    assert re.search(r'reason=backward-dts .*gap-ns=-3333333[34]', checked.stdout)
+    assert re.search(r'reason=backward-dts .*gap-ns=-20833333[34]', checked.stdout)
     assert re.search(r'video-codec-name=hevc hevc-rap=21', checked.stdout)
     assert 'stage=variant-fallback' in checked.stdout and 'attempt=2 remaining=1' in checked.stdout
     assert 'reason=backward-dts' in checked.stdout and 'reason=uncovered-gap' in checked.stdout

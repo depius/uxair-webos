@@ -429,7 +429,7 @@ static void fmp4_samples(const std::string& base) {
     const auto run = [&](const char* path, DirectError error, unsigned expected_opens, bool seek = false, double duration = 8,
                          bool distinct_stereo = false, bool seek_back = false) {
         const unsigned before = opens;
-        bool played = false, sought = false, returned = false;
+        bool played = false, sought = false, returned = false, duplicate_checked = false;
         DirectCommand command;
         command.kind = DirectCommandKind::Play;
         command.uri = base + path;
@@ -440,6 +440,12 @@ static void fmp4_samples(const std::string& base) {
             if (snapshot.state == DirectState::Playing && snapshot.position > (sought ? 4.3 : .5)) {
                 assert(snapshot.backend_loaded && snapshot.frame_observed && snapshot.audio_fed==snapshot.audio_enabled);
                 played = true;
+                if (seek && sought && !duplicate_checked && snapshot.position < 4.5) {
+                    command.kind = DirectCommandKind::Seek;
+                    command.position = 4.25;
+                    assert(player.control(command,now));
+                    duplicate_checked = true;
+                }
                 if (seek_back && sought && !returned) {
                     command.kind = DirectCommandKind::Seek;
                     command.position = 1;
@@ -456,7 +462,10 @@ static void fmp4_samples(const std::string& base) {
                     assert(player.control(command, now));
                     assert(player.tick(now += 8000000).state != DirectState::Error);
                     command.kind = DirectCommandKind::Seek;
+                    command.position = 2.8;
+                    assert(player.control(command,now));
                     command.position = 4.25;
+                    assert(player.control(command, now));
                     assert(player.control(command, now));
                     sought = true;
                     played = false;
@@ -485,6 +494,9 @@ static void fmp4_samples(const std::string& base) {
     run("/clip/media.m3u8", DirectError::None, 2, true);
     run("/long/media.m3u8", DirectError::None, 1, false, 94);
     run("/av1-only.m3u8", DirectError::VideoCodec, 0);
+    run("/phase46-avc.m3u8", DirectError::None, 1);
+    run("/phase46-unknown.m3u8", DirectError::None, 1);
+    run("/phase46-exhausted.m3u8", DirectError::VideoCodec, 0);
     run("/boundary.m3u8", DirectError::None, 2);
     run("/changed-map.m3u8", DirectError::None, 2);
     run("/missing-map.m3u8", DirectError::PlaylistInitSegment, 0);
@@ -518,11 +530,16 @@ static void fmp4_samples(const std::string& base) {
     run("/signed-cts/media.m3u8", DirectError::None, 3, true, 8, false, true);
     expect_audio=false;
     run("/sparse/media.m3u8", DirectError::None, 1);
+    run("/hevc-repeat/repeat.m3u8", DirectError::None, 1);
     expect_audio=true;
+    run("/overlap-33.m3u8", DirectError::Discontinuity, 1);
+    run("/overlap-208.m3u8", DirectError::Discontinuity, 1);
+    run("/hevc-ntsc/media.m3u8", DirectError::None, 2, true);
     run("/cra/media.m3u8", DirectError::None, 2, true);
     run("/hevc-boundary.m3u8", DirectError::None, 2);
     expected_width=3840; expected_height=2160; expected_fps=30;
     run("/uhd-master.m3u8",DirectError::None,1,false,4);
+    run("/phase46-uhd.m3u8",DirectError::None,1,false,4);
     run("/uhd-rejected-master.m3u8",DirectError::PlaylistVariant,0);
     run("/uhd-fast/media.m3u8",DirectError::HevcFrameRate,0);
     run("/uhd-hdr/media.m3u8",DirectError::HevcHdr,0);
@@ -536,6 +553,7 @@ static void fmp4_samples(const std::string& base) {
     run("/uhd/media.m3u8",DirectError::None,1,false,4);
     expected_width=1280; expected_height=720;
     run("/hevc-720/media.m3u8",DirectError::None,1,false,4);
+    run("/phase46-quality.m3u8",DirectError::None,1,false,4);
     expected_width=1920; expected_height=1080;
     run("/hevc-1080/media.m3u8",DirectError::None,1,false,4);
     expected_fps=60;
@@ -676,7 +694,7 @@ int main(int argc, char** argv) {
     control.kind = DirectCommandKind::Seek;
     control.position = 5;
     assert(player.control(control, now));
-    const auto seeking = player.tick(now);
+    const auto seeking = player.tick(now += 120000000);
     assert(seeking.state == DirectState::Loading || opens == 2);
     const auto sought = poll_for(DirectState::Playing, 4);
     assert(sought.position < 5 && opens == 2 && closes == 1);

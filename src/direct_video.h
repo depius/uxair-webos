@@ -75,6 +75,7 @@ class DirectSession {
     void reverse_loop();void close_reverse();
     std::mutex mutex_;std::deque<DirectCommand> commands_;DirectSnapshot snapshot_;std::string owner_,controller_,media_uuid_;
     uintptr_t encrypted_reverse_=0, play_connection_=0;
+    const char* last_sender_command_="none";
     std::array<uintptr_t, 16> retired_play_connections_{};
     uint64_t generation_=0;
     int64_t handoff_until_ms_=0;

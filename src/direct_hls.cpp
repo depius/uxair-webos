@@ -75,58 +75,99 @@ std::string attribute(const std::string& line, const char* key) {
     return {};
 }
 
-double variant_bandwidth(const std::string& tag, unsigned& preference, bool& unsupported_video) {
-    const auto codecs = attribute(tag, "CODECS");
-    bool hevc_possible = codecs.empty();
-    preference=2; // Undeclared codec, confirm from the initialization data.
-    const auto range=attribute(tag,"VIDEO-RANGE");
-    if(!range.empty() && range!="SDR") return 0;
-    if (!codecs.empty()) {
-        const auto comma = codecs.find(',');
-        if (comma != std::string::npos && codecs.find(',', comma + 1) != std::string::npos) return 0;
-        const auto trim = [](const std::string& codec) {
-            const auto start = codec.find_first_not_of(" \t");
-            return start == std::string::npos ? std::string() :
-                codec.substr(start, codec.find_last_not_of(" \t") - start + 1);
+struct VariantCapability {
+    double peak=0, average=0, fps=0;
+    int width=0, height=0;
+    const char* codec="undeclared";
+    const char* rejection=nullptr;
+    unsigned confidence=1;
+};
+
+VariantCapability b7_variant_capability(const std::string& tag) {
+    VariantCapability variant;
+    const auto reject=[&](const char* reason) {
+        variant.rejection=reason;
+        return variant;
+    };
+    const auto codecs=attribute(tag,"CODECS");
+    bool hevc_possible=codecs.empty();
+    if(!codecs.empty()) {
+        const auto trim=[](const std::string& codec) {
+            const auto start=codec.find_first_not_of(" \t");
+            return start==std::string::npos?std::string():
+                codec.substr(start,codec.find_last_not_of(" \t")-start+1);
         };
-        const auto first_codec = trim(codecs.substr(0, comma));
-        const auto second_codec = comma==std::string::npos?std::string():trim(codecs.substr(comma + 1));
-        const auto is_video=[](const std::string& codec) {
-            return starts(codec,"avc1.")||starts(codec,"avc3.")||starts(codec,"hvc1.1.")||starts(codec,"hev1.1.");
-        };
-        const bool first_video=is_video(first_codec);
-        const auto& video=first_video?first_codec:second_codec;
-        const auto& audio=first_video?second_codec:first_codec;
-        if(!is_video(video)||is_video(audio)) {
-            unsupported_video |= starts(first_codec,"av01.")||starts(second_codec,"av01.")||
-                starts(first_codec,"vp09.")||starts(second_codec,"vp09.");
-            return 0;
+        const auto comma=codecs.find(',');
+        for(size_t index=0;index<codecs.size();) {
+            const size_t end=codecs.find(',',index);
+            const auto codec=trim(codecs.substr(index,end-index));
+            if(starts(codec,"av01.")||codec=="av01") {
+                variant.codec="av1";
+                return reject("unsupported-video-codec");
+            }
+            if(end==std::string::npos) break;
+            index=end+1;
         }
-        const bool supported_audio=audio=="mp4a.40.2"||audio=="mp4a.40.5"||audio=="mp4a.40.29"||
+        if(comma!=std::string::npos && codecs.find(',',comma+1)!=std::string::npos)
+            return reject("multiple-codecs");
+        const auto first=trim(codecs.substr(0,comma));
+        const auto other=comma==std::string::npos?std::string():trim(codecs.substr(comma+1));
+        const auto avc=[](const std::string& codec) {return starts(codec,"avc1.")||starts(codec,"avc3.");};
+        const auto hevc=[](const std::string& codec) {return starts(codec,"hvc1.")||starts(codec,"hev1.");};
+        const bool video_first=avc(first)||hevc(first);
+        const auto& video=video_first?first:other;
+        const auto& audio=video_first?other:first;
+        if(avc(audio)||hevc(audio)) return reject("multiple-video-codecs");
+        if(avc(video)) {
+            variant.codec="h264";
+            if(video.size()!=11 || video.find_first_not_of("0123456789abcdefABCDEF",5)!=std::string::npos)
+                return reject("malformed-avc-codec");
+            const auto profile=std::strtoul(video.substr(5,2).c_str(),nullptr,16);
+            if(profile!=66&&profile!=77&&profile!=88&&profile!=100)
+                return reject("unsupported-avc-profile");
+        } else if(hevc(video)) {
+            variant.codec="hevc";
+            hevc_possible=starts(video,"hvc1.1.")||starts(video,"hev1.1.");
+            if(!hevc_possible) return reject("unsupported-hevc-profile");
+        } else {
+            if(starts(first,"vp09.")||starts(other,"vp09.")) variant.codec="vp9";
+            return reject("unsupported-video-codec");
+        }
+        const bool supported_audio=audio.empty()||audio=="mp4a.40.2"||audio=="mp4a.40.5"||audio=="mp4a.40.29"||
             audio=="mp4a.40.34"||audio=="mp4a.6B"||audio=="mp4a.6b"||audio=="mp4a.69"||
             audio=="mp3"||audio=="ac-3"||audio=="ec-3"||audio=="fLaC"||audio=="alac"||audio=="opus"||audio=="Opus";
-        hevc_possible=starts(video,"hvc1.1.")||starts(video,"hev1.1.");
-        if(starts(video,"avc1.")||starts(video,"avc3.")) preference=supported_audio?5:3;
-        else if(starts(video,"hvc1.1.")||starts(video,"hev1.1.")) preference=supported_audio?4:1;
-        else return 0;
+        if(!supported_audio) return reject("unsupported-audio-codec");
+        variant.confidence=2;
     }
-    if (!attribute(tag, "VIDEO").empty()) return 0;
-    const auto resolution = attribute(tag, "RESOLUTION");
-    bool uhd = false;
-    if (!resolution.empty()) {
-        const auto divider = resolution.find('x');
-        double width = 0, height = 0;
-        if (divider == std::string::npos || !decimal(resolution.substr(0, divider), width) ||
-            !decimal(resolution.substr(divider + 1), height) || width < 1 || height < 1 || width != std::floor(width) ||
-            height != std::floor(height) || width > direct_hevc_max_width || height > direct_hevc_max_height) return 0;
-        uhd = direct_hevc_uhd(int(width),int(height));
-        if (uhd && !hevc_possible) return 0;
+    const auto range=attribute(tag,"VIDEO-RANGE");
+    if(!range.empty() && range!="SDR") return reject("unsupported-video-range");
+    if(!attribute(tag,"VIDEO").empty()) return reject("separate-video");
+    const auto resolution=attribute(tag,"RESOLUTION");
+    bool uhd=false;
+    if(!resolution.empty()) {
+        const auto divider=resolution.find('x');
+        double width=0,height=0;
+        if(divider==std::string::npos || !decimal(resolution.substr(0,divider),width) ||
+           !decimal(resolution.substr(divider+1),height) || width<1 || height<1 ||
+           width!=std::floor(width) || height!=std::floor(height) ||
+           width>direct_hevc_max_width || height>direct_hevc_max_height)
+            return reject("unsupported-resolution");
+        variant.width=int(width);
+        variant.height=int(height);
+        uhd=direct_hevc_uhd(variant.width,variant.height);
+        if(uhd&&!hevc_possible) return reject("unsupported-resolution");
     }
-    const auto frame_rate = attribute(tag, "FRAME-RATE");
-    double fps = 0;
-    if (!frame_rate.empty() && (!decimal(frame_rate, fps) || fps <= 0 || fps > (uhd ? direct_hevc_uhd_max_fps : 60))) return 0;
-    double bandwidth = 0;
-    return decimal(attribute(tag, "BANDWIDTH"), bandwidth) && bandwidth <= 20000000 ? bandwidth : 0;
+    const auto frame_rate=attribute(tag,"FRAME-RATE");
+    if(!frame_rate.empty() && (!decimal(frame_rate,variant.fps) ||
+       variant.fps<=0 || variant.fps>(uhd?direct_hevc_uhd_max_fps:60)))
+        return reject("unsupported-frame-rate");
+    if(!decimal(attribute(tag,"BANDWIDTH"),variant.peak) || variant.peak<=0 || variant.peak>20000000)
+        return reject("unsupported-bandwidth");
+    const auto average=attribute(tag,"AVERAGE-BANDWIDTH");
+    variant.average=variant.peak;
+    if(!average.empty() && (!decimal(average,variant.average) || variant.average<=0 || variant.average>variant.peak))
+        return reject("invalid-average-bandwidth");
+    return variant;
 }
 
 bool parse_range(const std::string& value, HlsRange& range) {
@@ -341,7 +382,7 @@ bool encryption_box(uint32_t type) {
 }
 
 DirectError inspect_boxes(const uint8_t* at, size_t length, unsigned depth, bool& mvex,
-                          bool sample_descriptions = false) {
+                          bool sample_descriptions = false, unsigned* video_entries = nullptr) {
     if (depth>8) return DirectError::Mp4Boxes;
     Box child;
     while (length) {
@@ -356,8 +397,13 @@ DirectError inspect_boxes(const uint8_t* at, size_t length, unsigned depth, bool
         case fourcc('d','v','c','C'): case fourcc('d','v','v','C'): case fourcc('d','v','w','C'):
         case fourcc('d','v','h','1'): case fourcc('d','v','h','e'):
         case fourcc('m','d','c','v'): case fourcc('c','l','l','i'): return DirectError::HevcHdr;
+        case fourcc('a','v','0','1'):
         case fourcc('a','v','c','1'): case fourcc('a','v','c','3'):
-        case fourcc('h','v','c','1'): case fourcc('h','e','v','1'): skip=78; break;
+        case fourcc('h','v','c','1'): case fourcc('h','e','v','1'):
+            if(sample_descriptions && video_entries)
+                *video_entries|=child.type==fourcc('a','v','0','1')?1u:2u;
+            skip=78;
+            break;
         case fourcc('m','p','4','a'): case fourcc('f','L','a','C'):
         case fourcc('a','l','a','c'): case fourcc('O','p','u','s'):
             // The ALAC sample entry and its codec-specific child both use alac.
@@ -369,7 +415,7 @@ DirectError inspect_boxes(const uint8_t* at, size_t length, unsigned depth, bool
         }
         if (child.size<skip) return DirectError::Mp4Boxes;
         const auto error=inspect_boxes(child.data+skip,child.size-skip,depth+1,mvex,
-                                       child.type==fourcc('s','t','s','d'));
+                                       child.type==fourcc('s','t','s','d'),video_entries);
         if (error!=DirectError::None) return error;
     }
     return DirectError::None;
@@ -538,6 +584,23 @@ bool prefer_variant(double candidate, double selected) {
 
 void direct_hls_log_setup() { av_log_set_callback(hls_ffmpeg_log); }
 
+bool direct_mp4_init_is_av1(const std::string& init) {
+    const auto* at=reinterpret_cast<const uint8_t*>(init.data());
+    auto length=init.size();
+    unsigned entries=0;
+    bool mvex=false,seen_moov=false;
+    Box box;
+    while(length) {
+        if(!read_box(at,length,box)||encryption_box(box.type)) return false;
+        if(box.type==fourcc('m','o','o','v')) {
+            if(seen_moov||inspect_boxes(box.data,box.size,0,mvex,false,&entries)!=DirectError::None)
+                return false;
+            seen_moov=true;
+        }
+    }
+    return mvex && entries==1;
+}
+
 DirectError direct_parse_playlist(const std::string& text, const std::string& base, DirectPlaylist& playlist) {
     playlist = DirectPlaylist();
     if (text.size() > 256 * 1024) return DirectError::StreamLimit;
@@ -546,12 +609,11 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
     std::string line;
     if (!std::getline(lines, line) || (line != "#EXTM3U" && line != "#EXTM3U\r")) return DirectError::PlaylistSyntax;
     bool master = false, end = false, waiting_variant = false;
-    struct Variant { std::string url, audio; double bandwidth; unsigned preference; };
+    struct Variant { std::string url, audio; VariantCapability capability; unsigned index; };
     std::vector<Variant> candidates;
     std::map<std::string,bool> audio_groups;
     std::string variant_audio;
-    double bandwidth = 0;
-    unsigned preference = 0;
+    VariantCapability capability;
     int64_t duration = 0;
     unsigned variants = 0;
     bool unsupported_video = false;
@@ -566,7 +628,7 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
             const auto url = HlsRelay::resolve(base, line);
             if (url.empty()) return DirectError::PlaylistSyntax;
             if (master) {
-                candidates.push_back({url,variant_audio,bandwidth,preference});
+                candidates.push_back({url,variant_audio,capability,variants});
                 waiting_variant = false;
             } else {
                 if (playlist.segments.size() >= 4096 || playlist.duration_ns > 24 * 60 * 60 * second - duration)
@@ -585,7 +647,11 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
             if (end || duration || waiting_variant || init || period || next_range.length || !playlist.segments.empty()) return DirectError::PlaylistSyntax;
             if (++variants > 32) return DirectError::StreamLimit;
             master = waiting_variant = true;
-            bandwidth = variant_bandwidth(line,preference,unsupported_video);
+            capability=b7_variant_capability(line);
+            unsupported_video |= capability.rejection &&
+                (!strcmp(capability.rejection,"unsupported-video-codec")||
+                 !strcmp(capability.rejection,"unsupported-hevc-profile")||
+                 !strcmp(capability.rejection,"unsupported-avc-profile"));
             variant_audio=attribute(line,"AUDIO");
         } else if (starts(line,"#EXT-X-MEDIA:")) {
             if (attribute(line,"TYPE")=="AUDIO") {
@@ -659,18 +725,38 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
     if (master) {
         bool external_audio=false;
         candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[&](const Variant& variant) {
-            if (!variant.audio.empty()) {
+            const char* reason=variant.capability.rejection;
+            if(!reason && !variant.audio.empty()) {
                 const auto group=audio_groups.find(variant.audio);
-                if (group==audio_groups.end()||!group->second) {external_audio=true;return true;}
+                if(group==audio_groups.end()||!group->second) {
+                    external_audio=true;
+                    reason="separate-audio";
+                }
             }
-            return variant.bandwidth<=0;
+            if(reason) fprintf(stderr,"[direct-hls] stage=variant-declaration ordinal=%u codec=%s result=%s\n",
+                              variant.index,variant.capability.codec,reason);
+            return reason!=nullptr;
         }),candidates.end());
-        std::stable_sort(candidates.begin(),candidates.end(),[](const Variant& a,const Variant& b) {
-            return a.preference==b.preference?prefer_variant(a.bandwidth,b.bandwidth):a.preference>b.preference;
+        std::stable_sort(candidates.begin(),candidates.end(),[](const Variant& left,const Variant& right) {
+            const auto& a=left.capability;
+            const auto& b=right.capability;
+            if(a.confidence!=b.confidence) return a.confidence>b.confidence;
+            constexpr double budget=double(max_segment_bytes)*8/12;
+            if((a.peak<=budget)!=(b.peak<=budget)) return a.peak<=budget;
+            if(a.width*a.height!=b.width*b.height) return a.width*a.height>b.width*b.height;
+            if(a.fps!=b.fps) return a.fps>b.fps;
+            if(!strcmp(a.codec,"h264") && !strcmp(b.codec,"hevc")) return true;
+            if(!strcmp(a.codec,"hevc") && !strcmp(b.codec,"h264")) return false;
+            return prefer_variant(a.average,b.average);
         });
         for (auto& variant : candidates) {
-            if(std::find(playlist.variants.begin(),playlist.variants.end(),variant.url)==playlist.variants.end())
+            if(std::find(playlist.variants.begin(),playlist.variants.end(),variant.url)==playlist.variants.end()) {
+                const auto& c=variant.capability;
+                fprintf(stderr,"[direct-hls] stage=variant-ranked rank=%zu ordinal=%u codec=%s geometry=%dx%d fps=%.3f "
+                        "peak=%.0f average=%.0f\n",playlist.variants.size()+1,variant.index,c.codec,c.width,c.height,
+                        c.fps,c.peak,c.average);
                 playlist.variants.push_back(std::move(variant.url));
+            }
         }
         if(!playlist.variants.empty()) return DirectError::None;
         if(unsupported_video) return DirectError::VideoCodec;

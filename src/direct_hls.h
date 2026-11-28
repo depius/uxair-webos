@@ -27,6 +27,7 @@ struct DirectPlaylist {
     int64_t duration_ns = 0;
 };
 
+bool direct_mp4_init_is_av1(const std::string& init);
 DirectError direct_parse_playlist(const std::string& text, const std::string& base, DirectPlaylist& playlist);
 
 struct DirectAccessUnit {

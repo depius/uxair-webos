@@ -100,7 +100,10 @@ on_header_field(""")
     for field in ('on_url', 'on_header_field', 'on_header_value'):
         start = f'{field}(llhttp_t *parser, const char *at, size_t length)\n{{\n    http_request_t *request = parser->data;\n'
         source = replace_once(source, start, start +
-            '    if (request->encrypted && (request->header_bytes += length + 1) > 8192) return -1;\n')
+            # The reverse dispatcher already caps the exact wire length.
+            # llhttp may call a header callback once per input byte.
+            '    if (request->encrypted && !request->encrypted_reply && '
+            '(request->header_bytes += length + 1) > 8192) return -1;\n')
     source = replace_once(source, 'static int\non_message_complete', r"""static int
 on_headers_complete(llhttp_t *parser)
 {
