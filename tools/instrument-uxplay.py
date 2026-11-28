@@ -344,6 +344,8 @@ def instrument_encrypted_httpd(source):
     source = replace_once(source, '#include "httpd.h"\n',
         '#include "httpd.h"\n#include "direct_crypto.h"\n')
     source = replace_once(source, '            if (httpd->connections[i].pending_remove) {\n',
+        '            if (httpd->connections[i].pending_remove)\n'
+        '                uxair_video_cipher_abort(httpd->connections[i].user_data, "local-transport-removal");\n'
         '            if (httpd->connections[i].pending_remove ||\n'
         '                uxair_video_cipher_expired(httpd->connections[i].user_data) ||\n'
         '                uxair_video_cipher_service(httpd->connections[i].user_data, httpd->connections[i].socket_fd)) {\n')

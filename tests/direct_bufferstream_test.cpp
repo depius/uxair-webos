@@ -427,19 +427,26 @@ static void fmp4_samples(const std::string& base) {
     inject_retry = false;
     DirectBufferstream player;
     const auto run = [&](const char* path, DirectError error, unsigned expected_opens, bool seek = false, double duration = 8,
-                         bool distinct_stereo = false) {
+                         bool distinct_stereo = false, bool seek_back = false) {
         const unsigned before = opens;
-        bool played = false, sought = false;
+        bool played = false, sought = false, returned = false;
         DirectCommand command;
         command.kind = DirectCommandKind::Play;
         command.uri = base + path;
         assert(player.open(command, now, nullptr));
-        for (unsigned i = 0; i < 1800; ++i) {
+        for (unsigned i = 0; i < 1000+unsigned(duration*55); ++i) {
             const auto snapshot = player.tick(now += 20000000);
             assert(snapshot.buffer_bytes <= 16 * 1024 * 1024);
             if (snapshot.state == DirectState::Playing && snapshot.position > (sought ? 4.3 : .5)) {
                 assert(snapshot.backend_loaded && snapshot.frame_observed && snapshot.audio_fed==snapshot.audio_enabled);
                 played = true;
+                if (seek_back && sought && !returned) {
+                    command.kind = DirectCommandKind::Seek;
+                    command.position = 1;
+                    assert(player.control(command, now));
+                    returned = true;
+                    played = false;
+                }
                 if (seek && !sought) {
                     command.kind = DirectCommandKind::Pause;
                     assert(player.control(command, now));
@@ -476,6 +483,8 @@ static void fmp4_samples(const std::string& base) {
     run("/master.m3u8", DirectError::None, 1);
     run("/ranges.m3u8", DirectError::None, 1);
     run("/clip/media.m3u8", DirectError::None, 2, true);
+    run("/long/media.m3u8", DirectError::None, 1, false, 94);
+    run("/av1-only.m3u8", DirectError::VideoCodec, 0);
     run("/boundary.m3u8", DirectError::None, 2);
     run("/changed-map.m3u8", DirectError::None, 2);
     run("/missing-map.m3u8", DirectError::PlaylistInitSegment, 0);
@@ -502,6 +511,14 @@ static void fmp4_samples(const std::string& base) {
     expected_codec=MirrorCodec::ExperimentalHevc;
     run("/fallback-master.m3u8", DirectError::None, 1);
     run("/hevc/media.m3u8", DirectError::None, 2, true);
+    run("/third-variant.m3u8", DirectError::None, 1);
+    run("/gap.m3u8", DirectError::None, 1);
+    run("/backward.m3u8", DirectError::Discontinuity, 1);
+    run("/large-gap.m3u8", DirectError::Discontinuity, 1);
+    run("/signed-cts/media.m3u8", DirectError::None, 3, true, 8, false, true);
+    expect_audio=false;
+    run("/sparse/media.m3u8", DirectError::None, 1);
+    expect_audio=true;
     run("/cra/media.m3u8", DirectError::None, 2, true);
     run("/hevc-boundary.m3u8", DirectError::None, 2);
     expected_width=3840; expected_height=2160; expected_fps=30;
@@ -613,8 +630,8 @@ int main(int argc, char** argv) {
         "#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,CODECS=\"avc1.42c01f,mp4a.40.29\"\n"
         "he-aac.m3u8\n";
     assert(direct_parse_playlist(master, base + "/master.m3u8", selected) == DirectError::None);
-    assert(selected.variant == base + "/he-aac.m3u8");
-    assert(selected.alternate == base + "/variants/main.m3u8?token=PRIVATE");
+    assert(selected.variants.at(0) == base + "/he-aac.m3u8");
+    assert(selected.variants.at(1) == base + "/variants/main.m3u8?token=PRIVATE");
     assert(direct_parse_playlist("#EXTM3U\n#EXT-X-DISCONTINUITY\n", base + "/media.m3u8", selected)
            == DirectError::PlaylistDiscontinuity);
     assert(direct_parse_playlist("#EXTM3U\n#EXT-X-DATERANGE:ID=\"PRIVATE\"\n#EXT-X-DISCONTINUITY-SEQUENCE:0\n"

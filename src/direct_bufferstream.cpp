@@ -108,8 +108,8 @@ bool DirectBufferstream::open(const DirectCommand& play, int64_t now, DirectSess
 
 void DirectBufferstream::download(DirectCommand play) {
     try {
-        std::string alternate;
-        for (unsigned attempt=0;attempt<2;++attempt) {
+        std::vector<std::string> variants;
+        for (size_t attempt=0; !attempt || attempt<variants.size(); ++attempt) {
             DirectPlaylist playlist;
             bool try_alternate=false;
             for (unsigned level = 0; ; ++level) {
@@ -120,16 +120,17 @@ void DirectBufferstream::download(DirectCommand play) {
                 if (manifest.status != 200) { download_error_ = fetch_error(manifest); return; }
                 download_stage_ = DirectStage::PlaylistParse;
                 const auto parsed = direct_parse_playlist(manifest.data, manifest.url, playlist);
-                const char* type = !playlist.variant.empty() || parsed == DirectError::PlaylistVariant ? "master" :
+                const char* type = !playlist.variants.empty() || parsed == DirectError::PlaylistVariant ||
+                    (level==0 && parsed==DirectError::VideoCodec) ? "master" :
                     !playlist.segments.empty() ? "media" : "unknown";
                 std::fprintf(stderr, "[direct-hls] stage=playlist-parse depth=%u playlist=%s segments=%zu reason=%s tag=%s\n",
                              level, type, playlist.segments.size(), direct_error_name(parsed),
                              playlist.diagnostic_tag.empty() ? "none" : playlist.diagnostic_tag.c_str());
                 if (parsed != DirectError::None) { download_error_ = parsed; return; }
-                if (playlist.variant.empty()) break;
+                if (playlist.variants.empty()) break;
                 if (level == 1 || attempt) { download_error_ = DirectError::PlaylistNested; return; }
-                alternate=playlist.alternate;
-                play.uri = playlist.variant;
+                variants=std::move(playlist.variants);
+                play.uri=variants.front();
             }
             fprintf(stderr,"[direct-session] stage=playlist-ready generation=%llu segments=%zu\n",
                     (unsigned long long)play.generation,playlist.segments.size());
@@ -147,7 +148,9 @@ void DirectBufferstream::download(DirectCommand play) {
             AudioDecoder aac;
             HlsAudioDecoder audio;
             bool mute=false;
-            int64_t origin = 0, previous_dts = 0, previous_audio_pts = 0;
+            int64_t origin = 0, previous_dts = 0, previous_pts = 0, previous_audio_pts = 0;
+            int64_t previous_decode_end = 0, previous_mp4_end = 0, previous_mp4_offset = 0;
+            int video_codec=-1;
             unsigned prepared = 0;
             int width = 0, height = 0, audio_rate = 0, audio_channels = 0, audio_codec=-1;
             unsigned loaded_map=0, loaded_period=0;
@@ -235,13 +238,14 @@ void DirectBufferstream::download(DirectCommand play) {
                 if (prepared < 3 || result != DirectError::None)
                     log_segment(media, result, size_t(segment - playlist.segments.begin()));
                 if (result != DirectError::None) {
-                    if (!prepared && !attempt && !alternate.empty() &&
+                    if (!prepared && attempt+1<variants.size() &&
                         (result==DirectError::VideoCodec || result==DirectError::HevcProfile ||
                          result==DirectError::HevcGeometry || result==DirectError::HevcFrameRate ||
                          result==DirectError::HevcHdr || result==DirectError::AudioCodec)) {
-                        fprintf(stderr,"[direct-hls] stage=variant-fallback generation=%llu reason=%s\n",
-                                (unsigned long long)play.generation,direct_error_name(result));
-                        play.uri=alternate;
+                        fprintf(stderr,"[direct-hls] stage=variant-fallback generation=%llu attempt=%zu remaining=%zu reason=%s codec=%s\n",
+                                (unsigned long long)play.generation,attempt+1,variants.size()-attempt-1,
+                                direct_error_name(result),media.video_codec_name);
+                        play.uri=variants[attempt+1];
                         try_alternate=true;
                         break;
                     }
@@ -265,23 +269,57 @@ void DirectBufferstream::download(DirectCommand play) {
                     audio_rate = media.aac_sample_rate;
                     audio_channels = media.aac_channels;
                     audio_codec=media.audio_codec;
-                } else {
-                    const auto gap = media.first_video_dts_ns - previous_dts;
-                    if (gap <= 0 || gap > 250000000) {
-                        download_error_ = DirectError::Discontinuity;
-                        return;
-                    }
-                    if (!init.empty() && media.audio_packets) {
+                    video_codec=media.video_codec;
+                } else if(video_codec!=media.video_codec) {
+                    download_error_=DirectError::TrackChange;
+                    return;
+                }
+                const bool mp4=!init.empty();
+                if(prepared>1 && !boundary) {
+                    // DTS advances in decode order. Compare end-exclusive
+                    // sample intervals for fMP4 and leave PTS out of the gate.
+                    const auto expected=mp4?previous_decode_end:previous_dts;
+                    const auto gap=media.first_video_dts_ns-expected;
+                    const auto source_gap=media.mp4_decode_start_ns-previous_mp4_end;
+                    const char* reason=nullptr;
+                    if(media.first_video_dts_ns<=previous_dts) reason="backward-dts";
+                    else if(mp4 && source_gap < -media.video_tick_ns) reason="overlap";
+                    else if(mp4 && media.mp4_dts_offset_ns!=previous_mp4_offset) reason="decode-origin-change";
+                    else if(gap>250000000) reason="uncovered-gap";
+                    if(reason || prepared<=3 || (mp4 && (gap!=0 || media.mp4_pts_offset_ns!=0) && prepared<=9))
+                        fprintf(stderr,"[direct-timeline] generation=%llu segment=%zu track=%d timebase=%d/%d "
+                            "reason=%s previous-pts-ns=%lld current-pts-ns=%lld previous-dts-ns=%lld current-dts-ns=%lld "
+                            "expected-dts-ns=%lld gap-ns=%lld source-end-ns=%lld source-first-ns=%lld "
+                            "edit-offset-ns=%lld pts-correction-ns=%lld\n",
+                            (unsigned long long)play.generation,size_t(segment-playlist.segments.begin()),
+                            media.video_track,media.video_timebase_num,media.video_timebase_den,reason?reason:"accepted",
+                            (long long)previous_pts,(long long)media.first_video_pts_ns,(long long)previous_dts,
+                            (long long)media.first_video_dts_ns,(long long)expected,(long long)gap,(long long)previous_mp4_end,
+                            (long long)media.mp4_decode_start_ns,(long long)media.mp4_dts_offset_ns,
+                            (long long)media.mp4_pts_offset_ns);
+                    if(reason) {download_error_=DirectError::Discontinuity;return;}
+                    if (mp4 && media.audio_packets) {
                         const auto first_audio=std::find_if(media.packets.begin(),media.packets.end(),[](const DirectAccessUnit& packet){return !packet.video;});
                         const auto audio_gap=first_audio->pts_ns-previous_audio_pts;
-                        if(audio_gap<=0||audio_gap>250000000) { download_error_=DirectError::AudioTimestamp;return; }
+                        if(audio_gap<=0||audio_gap>250000000) {
+                            fprintf(stderr,"[direct-timeline] generation=%llu segment=%zu track=audio reason=pcm-boundary "
+                                "previous-pts-ns=%lld current-pts-ns=%lld gap-ns=%lld\n",
+                                (unsigned long long)play.generation,size_t(segment-playlist.segments.begin()),
+                                (long long)previous_audio_pts,(long long)first_audio->pts_ns,(long long)audio_gap);
+                            download_error_=DirectError::AudioTimestamp;
+                            return;
+                        }
                     }
                 }
                 if (!init.empty() && media.audio_packets) {
                     const auto last_audio=std::find_if(media.packets.rbegin(),media.packets.rend(),[](const DirectAccessUnit& packet){return !packet.video;});
                     previous_audio_pts=last_audio->pts_ns;
                 }
-                previous_dts = media.last_video_dts_ns;
+                previous_dts=media.last_video_dts_ns;
+                previous_pts=media.last_video_pts_ns;
+                previous_decode_end=media.video_decode_end_ns;
+                previous_mp4_end=media.mp4_decode_end_ns;
+                previous_mp4_offset=media.mp4_dts_offset_ns;
                 job->position_ns = segment->start_ns + std::min(media.skipped_ns, segment->duration_ns);
                 job->interval_start_ns = segment->start_ns;
                 job->interval_end_ns = segment->start_ns + segment->duration_ns;

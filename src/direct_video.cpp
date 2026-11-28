@@ -272,14 +272,26 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
     if (command.encrypted && (!token || controller.size()!=32)) return reply;
     const bool play=method=="POST"&&target=="/play";
     const bool control=method=="POST"&&!play;
+    const auto request_ms=direct_now_ms();
     if (command.encrypted) {
         const auto retired=std::find(retired_play_connections_.begin(),retired_play_connections_.end(),token);
         if (retired!=retired_play_connections_.end() ||
             (control && ((play_connection_ && token!=play_connection_) || handoff_until_ms_))) {
             reply.status=409;reply.reason="stale-play-connection";return reply;
         }
+        // Safari can finish the HTTP exchange that carried Play and poll
+        // over another authenticated connection from the same session.
+        if(!play_connection_ && handoff_until_ms_>request_ms && !stop_queued_ &&
+           method=="GET" && target=="/playback-info" && live_media(snapshot_.state)) {
+            play_connection_=token;
+            control_connection_=connection;
+            handoff_until_ms_=0;
+            if(lifecycle_records_++<64)
+                fprintf(stderr,"[direct-session] stage=play-handoff-rebound generation=%llu conn=%u\n",
+                        (unsigned long long)generation_,control_connection_);
+        }
     }
-    last_request_ms_=direct_now_ms();
+    last_request_ms_=request_ms;
     const bool native=snapshot_.backend!=DirectBackend::Bufferstream;
     const bool running=live_media(snapshot_.state) &&
         (native?snapshot_.state==DirectState::Playing:snapshot_.backend_running);
@@ -596,10 +608,10 @@ bool DirectSession::publish(DirectSnapshot s){
     }
     snapshot_=s;
     if(s.state!=prior&&(s.state!=DirectState::Buffering||prior!=DirectState::Loading)) event_locked(s.state);
-    if(play_connection_&&s.state!=prior)
-        fprintf(stderr,"[direct-session] state=%s stage=%s error=%s generation=%llu frame_observed=%d audio_feed_observed=%d\n",
-                direct_state_name(s.state),direct_stage_name(s.stage),direct_error_name(s.error),(unsigned long long)s.generation,
-                int(s.frame_observed),int(s.audio_fed));
+    if(!controller_.empty()&&s.state!=prior)
+        fprintf(stderr,"[direct-session] state=%s stage=%s error=%s generation=%llu conn=%u frame_observed=%d audio_feed_observed=%d "
+                "position=%.3f duration=%.3f\n",direct_state_name(s.state),direct_stage_name(s.stage),direct_error_name(s.error),
+                (unsigned long long)s.generation,control_connection_,int(s.frame_observed),int(s.audio_fed),s.position,s.duration);
     if(s.state==DirectState::Idle||s.state==DirectState::Ended||s.state==DirectState::Error){
         terminal_locked(s,s.stop_origin);
         play_connection_=0;handoff_until_ms_=0;stop_queued_=false;media_uuid_.clear();
@@ -675,6 +687,9 @@ void DirectSession::connection_lost(uintptr_t token,bool reverse_failure) {
     const auto retired=std::find(retired_play_connections_.begin(),retired_play_connections_.end(),token);
     if(retired!=retired_play_connections_.end()){*retired=0;return;}
     if(token==encrypted_reverse_) {
+        if(lifecycle_records_++<64)
+            fprintf(stderr,"[direct-session] stage=transport-closed role=reverse generation=%llu play-conn=%u failure=%d\n",
+                    (unsigned long long)generation_,control_connection_,int(reverse_failure));
         reverse_failed_|=reverse_failure;
         encrypted_reverse_=0;
         events_.clear();
@@ -689,6 +704,11 @@ void DirectSession::connection_lost(uintptr_t token,bool reverse_failure) {
         reverse_running_=false;reverse_token_=0;events_.clear();
         pending_data_.clear();pending_done_=true;event_cv_.notify_all();
     }
+    if(lifecycle_records_++<64)
+        fprintf(stderr,"[direct-session] stage=transport-closed role=play generation=%llu conn=%u reverse-attached=%d "
+                "state=%s position=%.3f duration=%.3f stop-pending=%d\n",
+                (unsigned long long)generation_,control_connection_,int(encrypted_reverse_!=0),
+                direct_state_name(snapshot_.state),snapshot_.position,snapshot_.duration,int(stop_queued_));
     play_connection_=0;
     if(stop_queued_) return; // A subsequent FIN cannot relabel an explicit Stop.
     if(!legacy && encrypted_reverse_ && live_media(snapshot_.state)) {
@@ -719,6 +739,9 @@ bool DirectSession::check_timeout(int64_t now_ms) {
     if (stop_queued_ || owner_.empty()) return false;
     if (handoff_until_ms_) {
         if (now_ms < handoff_until_ms_) return false;
+        if(lifecycle_records_++<64)
+            fprintf(stderr,"[direct-session] stage=play-handoff-expired generation=%llu conn=%u\n",
+                    (unsigned long long)generation_,control_connection_);
         stop_locked(DirectOrigin::SenderDisconnect);
         return true;
     }

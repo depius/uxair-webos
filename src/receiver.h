@@ -55,7 +55,7 @@ struct Receiver {
     ~Receiver();
     bool start(const std::string& directory, const Settings& settings);
     void stop();
-    void disconnect();
+    void disconnect(bool raop_only=false);
     void begin_close();
     void request_reset(ResetOrigin origin,int reason);
     void request_reset(ResetOrigin origin,int reason,unsigned epoch);

@@ -9,6 +9,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/bsf.h>
 #include <libavutil/mem.h>
+#include <libavutil/dict.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/log.h>
 #include <libavutil/intreadwrite.h>
@@ -74,7 +75,7 @@ std::string attribute(const std::string& line, const char* key) {
     return {};
 }
 
-double variant_bandwidth(const std::string& tag, unsigned& preference) {
+double variant_bandwidth(const std::string& tag, unsigned& preference, bool& unsupported_video) {
     const auto codecs = attribute(tag, "CODECS");
     bool hevc_possible = codecs.empty();
     preference=2; // Undeclared codec, confirm from the initialization data.
@@ -96,7 +97,11 @@ double variant_bandwidth(const std::string& tag, unsigned& preference) {
         const bool first_video=is_video(first_codec);
         const auto& video=first_video?first_codec:second_codec;
         const auto& audio=first_video?second_codec:first_codec;
-        if(!is_video(video)||is_video(audio)) return 0;
+        if(!is_video(video)||is_video(audio)) {
+            unsupported_video |= starts(first_codec,"av01.")||starts(second_codec,"av01.")||
+                starts(first_codec,"vp09.")||starts(second_codec,"vp09.");
+            return 0;
+        }
         const bool supported_audio=audio=="mp4a.40.2"||audio=="mp4a.40.5"||audio=="mp4a.40.29"||
             audio=="mp4a.40.34"||audio=="mp4a.6B"||audio=="mp4a.6b"||audio=="mp4a.69"||
             audio=="mp3"||audio=="ac-3"||audio=="ec-3"||audio=="fLaC"||audio=="alac"||audio=="opus"||audio=="Opus";
@@ -242,7 +247,14 @@ struct Demuxer {
         if (mp4) format->io_open=[](AVFormatContext*,AVIOContext**,const char*,int,AVDictionary**) {
             return AVERROR(EPERM);
         };
-        return avformat_open_input(&format, nullptr, input, nullptr) == 0 && (packet = av_packet_alloc());
+        AVDictionary* options=nullptr;
+        if(mp4) {
+            av_dict_set(&options,"use_tfdt","1",0);
+            av_dict_set(&options,"use_mfra_for","0",0);
+        }
+        const int opened=avformat_open_input(&format,nullptr,input,&options);
+        av_dict_free(&options);
+        return opened==0 && (packet=av_packet_alloc());
     }
 
     bool init_video(const AVStream& stream) {
@@ -363,7 +375,15 @@ DirectError inspect_boxes(const uint8_t* at, size_t length, unsigned depth, bool
     return DirectError::None;
 }
 
-DirectError inspect_fragment(const Box& moof, uint32_t& sequence) {
+struct Mp4SampleTime {
+    int64_t dts, composition;
+    uint32_t duration;
+};
+using Mp4Times = std::map<uint32_t,std::vector<Mp4SampleTime>>;
+using Mp4Defaults = std::map<uint32_t,uint32_t>;
+
+DirectError inspect_fragment(const Box& moof, uint32_t& sequence, const Mp4Defaults& defaults,
+                             Mp4Times& clocks, unsigned& total_samples) {
     auto* at=moof.data;
     auto remaining=moof.size;
     Box child;
@@ -380,15 +400,27 @@ DirectError inspect_fragment(const Box& moof, uint32_t& sequence) {
         if (++tracks>2) return DirectError::Mp4Track;
         auto* field=child.data;
         auto left=child.size;
-        bool tfhd=false,tfdt=false,trun=false;
+        bool tfhd=false,tfdt=false;
+        uint32_t track=0, default_duration=0;
+        uint64_t decode_time=0;
+        std::vector<Box> runs;
         Box entry;
         while (left) {
             if (!read_box(field,left,entry)) return DirectError::Mp4Boxes;
             if (encryption_box(entry.type)) return DirectError::EncryptedMedia;
             if (entry.type==fourcc('t','f','h','d')) {
-                if(tfhd||entry.size<8||(AV_RB32(entry.data)&1)) return DirectError::Mp4Boxes;
+                if(tfhd||entry.size<8||entry.data[0]) return DirectError::Mp4Boxes;
+                const uint32_t flags=AV_RB32(entry.data);
+                if(flags & ~0x03003au) return DirectError::Mp4Boxes;
+                const size_t duration_at=8+((flags&2)?4:0);
+                const size_t size=duration_at+((flags&8)?4:0)+((flags&16)?4:0)+((flags&32)?4:0);
+                if(entry.size!=size) return DirectError::Mp4Boxes;
+                track=AV_RB32(entry.data+4);
+                if(!track) return DirectError::Mp4Boxes;
+                const auto def=defaults.find(track);
+                default_duration=flags&8?AV_RB32(entry.data+duration_at):def==defaults.end()?0:def->second;
                 tfhd=true;
-                implicit_base|=(AV_RB32(entry.data)&0x020000)==0;
+                implicit_base|=(flags&0x020000)==0;
             } else if (entry.type==fourcc('t','f','d','t')) {
                 if(tfdt||entry.size<8||entry.data[0]>1||entry.size!=(entry.data[0]?12u:8u))
                     return DirectError::Mp4Boxes;
@@ -404,11 +436,13 @@ DirectError inspect_fragment(const Box& moof, uint32_t& sequence) {
     return tracks&&sequence_seen&&(!implicit_base||tracks==1)?DirectError::None:DirectError::Mp4Boxes;
 }
 
-DirectError inspect_mp4(const std::string& init, const std::string& fragment, unsigned& fragments) {
+DirectError inspect_mp4(const std::string& init, const std::string& fragment, unsigned& fragments,
+                        Mp4Times& clocks) {
     const auto* at=reinterpret_cast<const uint8_t*>(init.data());
     size_t remaining=init.size();
     Box box;
     bool ftyp=false,moov=false,mvex=false;
+    Mp4Defaults defaults;
     while(remaining) {
         if(!read_box(at,remaining,box)) return DirectError::Mp4Boxes;
         if(encryption_box(box.type)) return DirectError::EncryptedMedia;
@@ -420,19 +454,37 @@ DirectError inspect_mp4(const std::string& init, const std::string& fragment, un
             moov=true;
             const auto error=inspect_boxes(box.data,box.size,0,mvex);
             if(error!=DirectError::None) return error;
+            const auto* field=box.data;
+            auto left=box.size;
+            Box child;
+            while(left) {
+                if(!read_box(field,left,child)) return DirectError::Mp4Boxes;
+                if(child.type!=fourcc('m','v','e','x')) continue;
+                const auto* nested=child.data;
+                auto bytes=child.size;
+                Box entry;
+                while(bytes) {
+                    if(!read_box(nested,bytes,entry)) return DirectError::Mp4Boxes;
+                    if(entry.type!=fourcc('t','r','e','x')) continue;
+                    if(entry.size!=24||AV_RB32(entry.data)||
+                       !defaults.emplace(AV_RB32(entry.data+4),AV_RB32(entry.data+12)).second)
+                        return DirectError::Mp4Boxes;
+                }
+            }
         } else if(box.type!=fourcc('f','r','e','e')&&box.type!=fourcc('s','k','i','p')) return DirectError::Mp4Boxes;
     }
     if(!ftyp||!moov||!mvex) return DirectError::Mp4Boxes;
     at=reinterpret_cast<const uint8_t*>(fragment.data());remaining=fragment.size();
     bool awaiting_data=false;
     uint32_t previous_sequence=0;
+    unsigned total_samples=0;
     while(remaining) {
         if(!read_box(at,remaining,box)) return DirectError::Mp4Boxes;
         if(encryption_box(box.type)) return DirectError::EncryptedMedia;
         if(box.type==fourcc('m','o','o','f')) {
             if(awaiting_data||fragments>=128) return DirectError::Mp4Boxes;
             uint32_t sequence=0;
-            const auto error=inspect_fragment(box,sequence);
+            const auto error=inspect_fragment(box,sequence,defaults,clocks,total_samples);
             if(error!=DirectError::None) return error;
             if(fragments&&sequence<=previous_sequence) return DirectError::Mp4Boxes;
             previous_sequence=sequence;
@@ -478,6 +530,7 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
     unsigned preference = 0;
     int64_t duration = 0;
     unsigned variants = 0;
+    bool unsupported_video = false;
     unsigned init=0, period=0;
     HlsRange next_range;
     while (std::getline(lines, line)) {
@@ -508,7 +561,7 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
             if (end || duration || waiting_variant || init || period || next_range.length || !playlist.segments.empty()) return DirectError::PlaylistSyntax;
             if (++variants > 32) return DirectError::StreamLimit;
             master = waiting_variant = true;
-            bandwidth = variant_bandwidth(line,preference);
+            bandwidth = variant_bandwidth(line,preference,unsupported_video);
             variant_audio=attribute(line,"AUDIO");
         } else if (starts(line,"#EXT-X-MEDIA:")) {
             if (attribute(line,"TYPE")=="AUDIO") {
@@ -581,24 +634,23 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
     if (waiting_variant || duration || next_range.length) return DirectError::PlaylistSyntax;
     if (master) {
         bool external_audio=false;
-        const Variant* selected=nullptr;
-        const Variant* alternate=nullptr;
-        const auto preferable=[](const Variant& a,const Variant* b) {
-            return !b||a.preference>b->preference||
-                (a.preference==b->preference&&prefer_variant(a.bandwidth,b->bandwidth));
-        };
-        for (const auto& variant : candidates) {
+        candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[&](const Variant& variant) {
             if (!variant.audio.empty()) {
                 const auto group=audio_groups.find(variant.audio);
-                if (group==audio_groups.end()||!group->second) { external_audio=true; continue; }
+                if (group==audio_groups.end()||!group->second) {external_audio=true;return true;}
             }
-            if(variant.bandwidth<=0||(selected&&variant.url==selected->url)) continue;
-            if(preferable(variant,selected)){alternate=selected;selected=&variant;}
-            else if(preferable(variant,alternate)) alternate=&variant;
+            return variant.bandwidth<=0;
+        }),candidates.end());
+        std::stable_sort(candidates.begin(),candidates.end(),[](const Variant& a,const Variant& b) {
+            return a.preference==b.preference?prefer_variant(a.bandwidth,b.bandwidth):a.preference>b.preference;
+        });
+        for (auto& variant : candidates) {
+            if(std::find(playlist.variants.begin(),playlist.variants.end(),variant.url)==playlist.variants.end())
+                playlist.variants.push_back(std::move(variant.url));
         }
-        if(selected) playlist.variant=selected->url;
-        if(alternate) playlist.alternate=alternate->url;
-        return !playlist.variant.empty()?DirectError::None:external_audio?DirectError::SeparateAudio:DirectError::PlaylistVariant;
+        if(!playlist.variants.empty()) return DirectError::None;
+        if(unsupported_video) return DirectError::VideoCodec;
+        return external_audio?DirectError::SeparateAudio:DirectError::PlaylistVariant;
     }
     if (playlist.segments.empty()) return period?DirectError::PlaylistDiscontinuity:DirectError::PlaylistSyntax;
     return end ? DirectError::None : DirectError::PlaylistLive;
@@ -612,10 +664,11 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
     if (cancelled) return DirectError::FetchCancelled;
     if (data.size() > max_segment_bytes) return DirectError::StreamLimit;
     const bool mp4=!init.empty();
+    Mp4Times clocks;
     if (mp4) {
         segment.container="fmp4";
         if (init.size()>1024*1024) return DirectError::StreamLimit;
-        const auto result=inspect_mp4(init,data,segment.fragments);
+        const auto result=inspect_mp4(init,data,segment.fragments,clocks);
         if(result!=DirectError::None) return result;
     } else {
         // Match MPEG-TS even with a misleading suffix or MIME type.
@@ -709,6 +762,9 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
     segment.width = width;
     segment.height = height;
     int video_index = -1, audio_index = -1, result = 0;
+    size_t video_sample = 0;
+    int64_t edit_offset = 0;
+    const std::vector<Mp4SampleTime>* video_times = nullptr;
     unsigned packets = 0;
     int64_t shortest_decode_step = 0;
     int64_t first_packet_duration = 0;
@@ -785,6 +841,50 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
             if (stream.codecpar->codec_id != (segment.hevc?AV_CODEC_ID_HEVC:AV_CODEC_ID_H264)) return DirectError::VideoCodec;
             if (video_index >= 0 && packet.stream_index != video_index) return DirectError::MultipleTracks;
             video_index = packet.stream_index;
+            if (!video_sample && !segment.video_packets) {
+                segment.video_track=stream.id;
+                segment.video_timebase_num=stream.time_base.num;
+                segment.video_timebase_den=stream.time_base.den;
+                if(stream.time_base.num<=0||stream.time_base.den<=0) return timestamp_error(true,"timebase");
+                segment.video_tick_ns=std::max<int64_t>(1,av_rescale_q(1,stream.time_base,ns));
+            }
+            if(mp4) {
+                if(!video_times) {
+                    const auto found=clocks.find(uint32_t(stream.id));
+                    if(found==clocks.end()) return timestamp_error(true,"fmp4-track-clock");
+                    video_times=&found->second;
+                }
+                if(video_sample>=video_times->size()||packet.dts==AV_NOPTS_VALUE||
+                   av_rescale_q(packet.dts,stream.time_base,ns)<-second||
+                   av_rescale_q(packet.dts,stream.time_base,ns)>max_timestamp)
+                    return timestamp_error(true,"fmp4-sample-clock");
+                const auto& sample=(*video_times)[video_sample];
+                const auto source_ns=av_rescale_q(sample.dts,stream.time_base,ns);
+                const auto end_ns=av_rescale_q(sample.dts+sample.duration,stream.time_base,ns);
+                const auto composition_ns=av_rescale_q(sample.composition,stream.time_base,ns);
+                if(source_ns<0||source_ns>max_timestamp||end_ns<source_ns||end_ns-source_ns>second||
+                   !sample.duration||composition_ns< -13*second||composition_ns>13*second)
+                    return timestamp_error(true,"fmp4-sample-range");
+                if(!video_sample) {
+                    edit_offset=packet.dts-sample.dts;
+                    segment.mp4_decode_start_ns=source_ns;
+                    segment.mp4_dts_offset_ns=av_rescale_q(edit_offset,stream.time_base,ns);
+                } else if(source_ns<segment.mp4_decode_end_ns) {
+                    return timestamp_error(true,"fmp4-fragment-overlap");
+                }
+                if(packet.dts-sample.dts!=edit_offset)
+                    return timestamp_error(true,"fmp4-decode-origin");
+                segment.mp4_decode_end_ns=end_ns;
+                const auto pts=packet.dts+sample.composition;
+                if(!video_sample && packet.pts!=AV_NOPTS_VALUE) {
+                    const auto original_pts=av_rescale_q(packet.pts,stream.time_base,ns);
+                    if(original_pts>=-second&&original_pts<=max_timestamp)
+                        segment.mp4_pts_offset_ns=av_rescale_q(pts,stream.time_base,ns)-original_pts;
+                }
+                packet.pts=pts;
+                packet.duration=sample.duration;
+                ++video_sample;
+            }
             if(mp4 && !demux.convert_video(stream)) return segment.hevc?DirectError::HevcConfiguration:DirectError::H264AnnexB;
             if(packet.size<=0 || size_t(packet.size)>max_packet_bytes) return DirectError::StreamLimit;
             bool keyframe=false, in_band_configuration=false;
@@ -877,7 +977,11 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
                 segment.first_video_dts_ns = unit.dts_ns;
                 segment.starts_with_idr = keyframe;
                 first_video_pts = unit.pts_ns;
+                segment.first_video_pts_ns=unit.pts_ns;
             }
+            segment.last_video_pts_ns=unit.pts_ns;
+            segment.video_decode_end_ns=mp4?av_rescale_q(packet.dts+packet.duration,stream.time_base,ns):
+                unit.dts_ns+unit.duration_ns;
             if (unit.pts_ns < unit.dts_ns) ++segment.reordered;
             segment.last_video_dts_ns = unit.dts_ns;
             ++segment.video_packets;
@@ -970,6 +1074,7 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
     if (cancelled) return DirectError::FetchCancelled;
     if (result != AVERROR_EOF) return DirectError::DemuxRead;
     if (mp4 && video_index<0) return DirectError::Mp4Track;
+    if (video_times && video_sample!=video_times->size()) return timestamp_error(true,"fmp4-sample-count");
     if (video_index < 0) return DirectError::MissingH264;
     if (!segment.video_packets) return segment.hevc?DirectError::HevcConfiguration:
         segment.idr?DirectError::H264Configuration:DirectError::H264Keyframe;

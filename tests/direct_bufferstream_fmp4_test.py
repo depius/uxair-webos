@@ -22,7 +22,7 @@ HEADER = '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-PLAYLIST-TY
 
 def generate(directory, rate, seconds, video=True, split_tracks=False, silent_1080p=False, codec='avc',
              audio_codec='aac', channels=2, container='fmp4', size=None, fps=30,
-             transfer=None, audio_source=None):
+             transfer=None, audio_source=None, signed_offsets=False):
     directory.mkdir()
     audio = f'anullsrc=cl=stereo:r={rate}' if silent_1080p else f'sine=frequency=440:sample_rate={rate}'
     command = ['ffmpeg', '-nostdin', '-v', 'error']
@@ -59,11 +59,39 @@ def generate(directory, rate, seconds, video=True, split_tracks=False, silent_10
     if container == 'fmp4':
         command += ['-hls_fmp4_init_filename', 'init.mp4', '-hls_segment_filename', 'part%d.m4s']
     command += ['media.m3u8']
-    if split_tracks:
-        command[-1:-1] = ['-hls_segment_options', 'movflags=+separate_moof']
+    movflags = ('+separate_moof' if split_tracks else '') + ('+negative_cts_offsets' if signed_offsets else '')
+    if movflags:
+        command[-1:-1] = ['-hls_segment_options', 'movflags=' + movflags]
     if audio_codec == 'flac':
         command[-1:-1] = ['-strict', '-2', '-hls_segment_options', 'strict=-2']
     subprocess.run(command, cwd=directory, check=True, timeout=35)
+
+
+def shift_video_tfdt(fragment, delta):
+    data = bytearray(fragment)
+
+    def boxes(first, end):
+        while first < end:
+            size, kind = struct.unpack_from('>I4s', data, first)
+            assert 8 <= size <= end-first
+            yield kind, first+8, first+size
+            first += size
+
+    for kind, start, stop in boxes(0, len(data)):
+        if kind != b'moof':
+            continue
+        for kind, start, stop in boxes(start, stop):
+            if kind != b'traf':
+                continue
+            fields = {kind: start for kind, start, _ in boxes(start, stop)}
+            if struct.unpack_from('>I', data, fields[b'tfhd']+4)[0] != 1:
+                continue
+            pos = fields[b'tfdt']
+            fmt = '>Q' if data[pos] == 1 else '>I'
+            base = struct.unpack_from(fmt, data, pos+4)[0]
+            struct.pack_into(fmt, data, pos+4, base+delta)
+            return data
+    raise AssertionError('fixture video tfdt missing')
 
 
 def aac_sample(root, profile, fixture, digest):
@@ -160,6 +188,9 @@ with tempfile.TemporaryDirectory(prefix='uxair-fmp4-') as folder:
     generate(root / 'silent', 44100, 4, silent_1080p=True)
     generate(root / 'hevc', 44100, 8, codec='hevc')
     generate(root / 'cra', 44100, 8, codec='cra')
+    generate(root / 'signed-cts', 44100, 8, codec='hevc', signed_offsets=True)
+    generate(root / 'sparse', 44100, 8, codec='hevc', fps=2, audio_codec='none')
+    generate(root / 'long', 44100, 94, size='640x480')
     generate(root / 'main10', 44100, 2, codec='main10')
     generate(root / 'av1', 44100, 2, codec='av1')
     generate(root / 'mp3', 32000, 8, audio_codec='mp3', channels=1, container='mpegts')
@@ -273,6 +304,23 @@ with tempfile.TemporaryDirectory(prefix='uxair-fmp4-') as folder:
                                          codec_variant('clip/media.m3u8', avc, 600000))
     (root / 'fallback-master.m3u8').write_text('#EXTM3U\n' + codec_variant('av1/media.m3u8', avc, 700000) +
                                             codec_variant('hevc/media.m3u8', hevc, 750000))
+    (root / 'av1-only.m3u8').write_text(
+        '#EXTM3U\n' + codec_variant('should-not-fetch.m3u8', 'av01.0.05M.08', 2000000))
+    (root / 'third-variant.m3u8').write_text(
+        '#EXTM3U\n' + codec_variant('av1/media.m3u8', avc, 2000000) +
+        codec_variant('av1/media.m3u8?variant=2', hevc, 1900000) +
+        codec_variant('hevc/media.m3u8', hevc, 1800000))
+    source = root / 'hevc'
+    for name, delta in [('gap', 300), ('backward', -12288), ('large-gap', 12288)]:
+        body = init('hevc/init.mp4')
+        for i in range(4):
+            original = f'part{i}.m4s'
+            filename = original
+            if i == 3:
+                filename = f'{name}-{original}'
+                (source / filename).write_bytes(shift_video_tfdt((source / original).read_bytes(), delta))
+            body += entry(f'hevc/{filename}')
+        playlist(name, body)
 
     prefix = b'unused!'
     init_bytes = (clip / 'init.mp4').read_bytes()
@@ -331,7 +379,7 @@ with tempfile.TemporaryDirectory(prefix='uxair-fmp4-') as folder:
         try:
             checked = subprocess.run(['build/tests/direct-bufferstream-test',
                                       f'http://{ip}:{server.server_port}', '--fmp4'],
-                                     timeout=105, cwd=ROOT, env=dict(os.environ, UXAIR_DIRECT_LAN=ip),
+                                     timeout=145, cwd=ROOT, env=dict(os.environ, UXAIR_DIRECT_LAN=ip),
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         finally:
             server.shutdown()
@@ -350,7 +398,10 @@ with tempfile.TemporaryDirectory(prefix='uxair-fmp4-') as folder:
     assert 'stage=manifest-cancelled' in checked.stdout and 'stage=replace-completed' in checked.stdout
     assert re.search(r'video-codec-id=\d+ video-codec-name=av1', checked.stdout)
     assert re.search(r'video-codec-name=hevc hevc-rap=21', checked.stdout)
-    assert 'stage=variant-fallback' in checked.stdout
+    assert 'stage=variant-fallback' in checked.stdout and 'attempt=2 remaining=1' in checked.stdout
+    assert 'reason=backward-dts' in checked.stdout and 'reason=uncovered-gap' in checked.stdout
+    assert re.search(r'reason=accepted .*gap-ns=[1-9]\d+ .*pts-correction-ns=', checked.stdout)
+    assert re.search(r'pts-correction-ns=-[1-9]\d+', checked.stdout)
     assert 'stage=manifest-fetch error=http-401' in checked.stdout and 'stage=manifest-fetch error=http-403' in checked.stdout
     for codec, channels, rate in [('mp3', 1, 32000), ('ac3', 6, 48000), ('eac3', 6, 48000)]:
         assert re.search(rf'source-codec={codec} source-channels={channels} source-rate={rate} .*conversion=decode-pcm', checked.stdout)

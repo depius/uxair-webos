@@ -129,6 +129,13 @@ def main():
         return NULL;
     }
 """, '    /* Media ingress uses the epoch-aware UxAir hooks. */\n')
+    source += """
+#ifdef UXAIR_DIRECT_BUILD
+void uxair_remove_raop_connections(raop_t *raop) {
+    httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_RAOP);
+}
+#endif
+"""
     generated = {
         'lifecycle-raop.c': source,
         'uxair_raop_handlers.h': bind_setup(instrument_handler(originals['raop_handlers.h'])),

@@ -15,6 +15,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -395,7 +396,35 @@ int main(int argc, char **argv) {
             DirectCommand action;
             auto snapshot=receiver.direct.snapshot();
             if(step=='d') receiver.disconnect();
-            else if(step=='u') {
+            else if(step=='q') {
+                assert(receiver.direct_active);
+                uxair_sender_video_reset(&receiver,RESET_TYPE_RTP_SHUTDOWN,receiver.transport_epoch);
+                assert(receiver.take_reset().pending());
+                receiver.disconnect(true);
+                assert(receiver.direct_active && receiver.direct.snapshot().state==DirectState::Playing);
+            } else if(step=='v'||step=='n') {
+                receiver.mirror=step=='v';
+            } else if(step=='z') {
+                bool admitted=false;
+                const auto epoch=uxair_admit_bound_transport(&receiver,"fixture-mirror","fixture","fixture",&admitted,4);
+                assert(admitted && !receiver.direct_active);
+                receiver.mirror=true;
+                receiver.disconnect(true);
+                uxair_transport_closed(&receiver,4,epoch);
+                assert(!receiver.direct_block_reason(true));
+            } else if(step=='w') {
+                for(unsigned i=0;i<500;++i) {
+                    receiver.direct.check_timeout(now_ns()/1000000);
+                    if(receiver.direct.take(action) && action.kind==DirectCommandKind::Stop) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                assert(action.kind==DirectCommandKind::Stop && action.origin==DirectOrigin::SenderDisconnect);
+                snapshot=receiver.direct.snapshot();
+                snapshot.state=DirectState::Ended;
+                snapshot.stop_origin=action.origin;
+                receiver.release_direct(true);
+                assert(receiver.direct.publish(snapshot));
+            } else if(step=='u') {
                 bool admitted=false;
                 idle_epoch=uxair_admit_bound_transport(&receiver,"fixture-raop","fixture","fixture",&admitted,1);
                 assert(admitted);
@@ -414,6 +443,11 @@ int main(int argc, char **argv) {
                 assert(receiver.direct_active);
             }
             else if(step=='b'||step=='i') {
+                if(step=='i') {
+                    bool admitted=false;
+                    uxair_admit_bound_transport(&receiver,"fixture-raop","fixture","fixture",&admitted,4);
+                    assert(admitted);
+                }
                 receiver.has_audio=true;
                 receiver.last_audio_arrival=step=='b'?1:0;
             }

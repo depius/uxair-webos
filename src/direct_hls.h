@@ -20,8 +20,7 @@ struct DirectSegment {
 struct DirectInitSegment { std::string url; HlsRange range; };
 
 struct DirectPlaylist {
-    std::string variant;
-    std::string alternate;
+    std::vector<std::string> variants;
     std::string diagnostic_tag;
     std::vector<DirectSegment> segments;
     std::vector<DirectInitSegment> maps;
@@ -51,6 +50,10 @@ struct DirectDemuxedSegment {
     int aac_channels = 0;
     int64_t first_video_dts_ns = 0;
     int64_t last_video_dts_ns = 0;
+    int64_t first_video_pts_ns = 0, last_video_pts_ns = 0, video_decode_end_ns = 0;
+    int64_t video_tick_ns = 0, mp4_decode_start_ns = 0, mp4_decode_end_ns = 0;
+    int64_t mp4_dts_offset_ns = 0, mp4_pts_offset_ns = 0;
+    int video_track = 0, video_timebase_num = 0, video_timebase_den = 0;
     int64_t skipped_ns = 0;
     size_t bytes = 0;
     const char* container = "unknown";

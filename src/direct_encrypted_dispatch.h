@@ -159,7 +159,7 @@ static int uxair_encrypted_send(raop_conn_t *conn,int fd,const char *data,int n)
 int uxair_video_cipher_service(void *opaque,int fd) {
     raop_conn_t *conn=opaque;
     uxair_crypto_t *crypto=&conn->video_crypto;
-    if(!crypto->reverse||crypto->reverse_ack_ms) return 0;
+    if(!crypto->reverse||crypto->reverse_ack_ms||crypto->request||crypto->buffered) return 0;
     char event[8192];
     const int n=uxair_direct_next_event(conn->raop->callbacks.cls,(unsigned long)conn,event,sizeof(event),&crypto->reverse_generation);
     if(n<=0) {
@@ -200,7 +200,6 @@ static int uxair_encrypted_http(void *opaque, const unsigned char *data, size_t 
     if (crypto->received == 1)
         fprintf(stderr, "[video-crypto] conn=%u encrypted_records_rx=1\n", conn->wire_id);
     while (n) {
-        if (crypto->reverse && !crypto->reverse_ack_ms) return uxair_reverse_ack_rejected(conn,"no-event-outstanding");
         if (!crypto->request) {
             crypto->request = http_request_init();
             if (!crypto->request) return -3;
@@ -227,17 +226,28 @@ static int uxair_encrypted_http(void *opaque, const unsigned char *data, size_t 
             const char *session = http_request_get_header(request,"X-Apple-Session-ID");
             if (session && strcmp(session,conn->video_pair_owner))
                 return uxair_reverse_ack_rejected(conn,"session-mismatch");
-            if ((size_t)consumed!=n) return uxair_reverse_ack_rejected(conn,"trailing-data");
-            if (crypto->reverse_sequence<=16)
-                fprintf(stderr,"[reverse-channel] conn=%u ack=accepted fragmented=%d event=%u generation=%llu outstanding=0\n",
-                        conn->wire_id,crypto->http_bytes!=0,crypto->reverse_sequence,
-                        (unsigned long long)crypto->reverse_generation);
-            crypto->reverse_ack_ms=0;
+            if (crypto->reverse_ack_ms) {
+                if (crypto->reverse_sequence<=16)
+                    fprintf(stderr,"[reverse-channel] conn=%u ack=accepted fragmented=%d event=%u generation=%llu outstanding=0\n",
+                            conn->wire_id,crypto->http_bytes!=0,crypto->reverse_sequence,
+                            (unsigned long long)crypto->reverse_generation);
+                crypto->reverse_ack_ms=0;
+                crypto->reverse_extra_acks=0;
+            } else {
+                // A well-formed authenticated reply without a pending event
+                // is advisory. It never acknowledges a later queued event.
+                if (++crypto->reverse_extra_acks>4) return uxair_reverse_ack_rejected(conn,"extra-ack-limit");
+                if (crypto->reverse_sequence<=16)
+                    fprintf(stderr,"[reverse-channel] conn=%u ack=ignored reason=no-event-outstanding event=%u generation=%llu outstanding=0\n",
+                            conn->wire_id,crypto->reverse_sequence,(unsigned long long)crypto->reverse_generation);
+            }
             http_request_destroy(crypto->request);
             crypto->request=NULL;
             crypto->http_bytes=0;
             crypto->http_deadline_ms=0;
-            return 0;
+            data+=consumed;
+            n-=(size_t)consumed;
+            continue;
         }
         uxair_wire_stats_t *stats = &conn->raop->wire;
         ++stats->crypto_requests;

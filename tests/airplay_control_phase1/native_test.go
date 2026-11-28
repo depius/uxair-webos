@@ -230,6 +230,9 @@ func TestNativeEncryptedDispatcher(t *testing.T) {
 	step("b")
 	writeQuery(a, playRequest, 409)
 	step("i")
+	step("v")
+	writeQuery(a, playRequest, 409)
+	step("n")
 	writeQuery(a, playRequest, 200)
 	event(reversePeer, "loading")
 	if body := writeQuery(a, query, 200); !bytes.Contains(body, []byte("<key>readyToPlay</key><false/>")) {
@@ -256,20 +259,11 @@ func TestNativeEncryptedDispatcher(t *testing.T) {
 	readEvent(reversePeer, "playing")
 	ack := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
 	reversePeer.write(reversePeer.seal(ack + ack))
-	requireClosed(reversePeer)
-	reversePeer = makePeer()
-	reversePeer.upgrade()
-	writeQuery(reversePeer, reverse, 101)
-	readEvent(reversePeer, "playing")
-	firstAck, extraAck := reversePeer.seal(ack), reversePeer.seal(ack)
-	reversePeer.write(append(firstAck, extraAck...))
-	requireClosed(reversePeer)
-	reversePeer = makePeer()
-	reversePeer.upgrade()
-	writeQuery(reversePeer, reverse, 101)
-	event(reversePeer, "playing")
+	// A second, fragmented idle reply must drain before the next event.
+	reversePeer.write(reversePeer.seal("HTTP/1.1 200 OK\r\nContent-"))
 	writeQuery(a, "POST /rate?value=0 HTTP/1.1\r\n\r\n", 200)
 	step("a")
+	reversePeer.write(reversePeer.seal("Length: 0\r\n\r\n"))
 	event(reversePeer, "paused")
 	if body := writeQuery(a, query, 200); !bytes.Contains(body, []byte("<key>rate</key><real>0</real>")) ||
 		!bytes.Contains(body, []byte("<key>readyToPlay</key><true/>")) {
@@ -277,7 +271,41 @@ func TestNativeEncryptedDispatcher(t *testing.T) {
 	}
 	writeQuery(a, "POST /rate?value=1 HTTP/1.1\r\n\r\n", 200)
 	step("r")
-	event(reversePeer, "playing")
+	readEvent(reversePeer, "playing")
+	firstAck, extraAck := reversePeer.seal(ack), reversePeer.seal(ack)
+	reversePeer.write(append(firstAck, extraAck...))
+	// A real RAOP TEARDOWN and UI-side RAOP reset leave encrypted
+	// playback and reverse channels usable.
+	teardown, err := hex.DecodeString("62706c6973743030d0080000000000000101000000000000000100000000000000000000000000000009")
+	must(t, err)
+	_, err = fmt.Fprintf(raop, "TEARDOWN * RTSP/1.0\r\nCSeq: 2\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: %d\r\n\r\n%s", len(teardown), teardown)
+	must(t, err)
+	for first := true; ; first = false {
+		line, err := raopWire.ReadString('\n')
+		must(t, err)
+		if first && !strings.HasPrefix(line, "RTSP/1.0 200 ") {
+			t.Fatal("RAOP TEARDOWN failed")
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	step("q")
+	_, err = raopWire.ReadByte()
+	if err != io.EOF {
+		t.Fatalf("RAOP-only reset left the transport open: %v", err)
+	}
+	raop = dial()
+	raopWire = bufio.NewReader(raop)
+	if body := writeQuery(a, query, 200); !bytes.Contains(body, []byte("<key>rate</key><real>1</real>")) {
+		t.Fatal("RAOP teardown disturbed Direct Video")
+	}
+	rebound := makePeer()
+	rebound.upgrade()
+	a.socket.Close()
+	time.Sleep(150 * time.Millisecond)
+	writeQuery(rebound, query, 200)
+	a = rebound
 	writeQuery(a, playRequest, 200)
 	item, err := hex.DecodeString("62706c6973743030d1010254757569645f10107068617365332d746573742d6974656d080b100000000000000101000000000000000300000000000000000000000000000023")
 	must(t, err)
@@ -375,6 +403,32 @@ func TestNativeEncryptedDispatcher(t *testing.T) {
 	plain.upgrade()
 	plain.write([]byte(query))
 	requireClosed(plain)
+	for _, playing := range []bool{false, true} {
+		owner := makePeer()
+		owner.upgrade()
+		var observer *peer
+		if playing {
+			observer = makePeer()
+			observer.upgrade()
+			writeQuery(observer, reverse, 101)
+		}
+		writeQuery(owner, playRequest, 200)
+		if playing {
+			event(observer, "loading")
+			step("p")
+			event(observer, "playing")
+		}
+		owner.socket.Close()
+		step("w")
+		if playing {
+			event(observer, "stopped")
+			observer.socket.Close()
+		}
+	}
+	step("z")
+	raop.Close()
+	raop = dial()
+	raopWire = bufio.NewReader(raop)
 	raopOptions(3)
 	raop.Close()
 	disconnect := makePeer()
@@ -400,8 +454,9 @@ func TestNativeEncryptedDispatcher(t *testing.T) {
 		"reason=proof-rejected", "reason=unsupported-pairing-format", "reason=unsupported-pairing-mode",
 		"reason=record-authentication", "reason=encrypted-http-framing",
 		"ack=accepted fragmented=1", "ack=rejected reason=body-not-empty",
-		"ack=rejected reason=no-event-outstanding", "ack=rejected reason=trailing-data",
-		"admitted=4 ", "reverse_upgrades=4", "encrypted_active=0",
+		"ack=ignored reason=no-event-outstanding", "stage=play-handoff-expired",
+		"admitted=6 ", "reverse_upgrades=3", "encrypted_active=0",
+		"transport-closed role=play", "stop-class=sender-disconnect", "stage=play-handoff-rebound",
 		"reason=stale-play-connection", "stage=replace-requested", "outstanding=0",
 		"stop-class=sender-remove", "action=playlistRemove status=409", "property=isInterestedInDateRange status=200",
 		"reservation=transport-reserved", "transition=release-idle",
