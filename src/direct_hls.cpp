@@ -424,14 +424,38 @@ DirectError inspect_fragment(const Box& moof, uint32_t& sequence, const Mp4Defau
             } else if (entry.type==fourcc('t','f','d','t')) {
                 if(tfdt||entry.size<8||entry.data[0]>1||entry.size!=(entry.data[0]?12u:8u))
                     return DirectError::Mp4Boxes;
+                decode_time=entry.data[0]?AV_RB64(entry.data+4):AV_RB32(entry.data+4);
                 tfdt=true;
             } else if (entry.type==fourcc('t','r','u','n')) {
-                if(entry.size<8||(!trun&&!(AV_RB32(entry.data)&1))||AV_RB32(entry.data+4)>max_segment_packets)
+                if(entry.size<8||entry.data[0]>1||runs.size()>=max_segment_packets)
                     return DirectError::Mp4Boxes;
-                trun=true;
+                runs.push_back(entry);
             }
         }
-        if (!tfhd||!tfdt||!trun) return DirectError::Mp4Boxes;
+        if(!tfhd||!tfdt||runs.empty()||decode_time>uint64_t(INT64_MAX)) return DirectError::Mp4Boxes;
+        auto& timeline=clocks[track];
+        if(clocks.size()>2) return DirectError::Mp4Track;
+        for(const auto& run:runs) {
+            const auto flags=AV_RB32(run.data)&0xffffff;
+            const auto count=AV_RB32(run.data+4);
+            if((flags&~0xf05u)||(&run==&runs.front()&&!(flags&1))||
+               count>max_segment_packets-total_samples) return DirectError::Mp4Boxes;
+            const size_t header=8+((flags&1)?4:0)+((flags&4)?4:0);
+            const size_t words=unsigned(bool(flags&0x100))+unsigned(bool(flags&0x200))+
+                unsigned(bool(flags&0x400))+unsigned(bool(flags&0x800));
+            if(run.size!=header+count*4*words) return DirectError::Mp4Boxes;
+            const uint8_t* sample=run.data+header;
+            for(unsigned i=0;i<count;++i,sample+=4*words) {
+                const uint32_t duration=flags&0x100?AV_RB32(sample):default_duration;
+                const uint32_t offset=flags&0x800?AV_RB32(sample+4*(words-1)):0;
+                const int64_t composition=run.data[0] && (offset&0x80000000u)?
+                    int64_t(offset)-0x100000000LL:offset;
+                if(decode_time>uint64_t(INT64_MAX)-duration) return DirectError::Mp4Boxes;
+                timeline.push_back({int64_t(decode_time),composition,duration});
+                decode_time+=duration;
+            }
+            total_samples+=count;
+        }
     }
     return tracks&&sequence_seen&&(!implicit_base||tracks==1)?DirectError::None:DirectError::Mp4Boxes;
 }
@@ -466,7 +490,7 @@ DirectError inspect_mp4(const std::string& init, const std::string& fragment, un
                 while(bytes) {
                     if(!read_box(nested,bytes,entry)) return DirectError::Mp4Boxes;
                     if(entry.type!=fourcc('t','r','e','x')) continue;
-                    if(entry.size!=24||AV_RB32(entry.data)||
+                    if(entry.size!=24||AV_RB32(entry.data)||defaults.size()>=8||
                        !defaults.emplace(AV_RB32(entry.data+4),AV_RB32(entry.data+12)).second)
                         return DirectError::Mp4Boxes;
                 }
