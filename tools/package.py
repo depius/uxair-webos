@@ -59,6 +59,7 @@ def main():
     strip = SDK / 'bin/arm-webos-linux-gnueabi-strip'
     subprocess.run([str(strip), str(stage / 'uxair')], check=True)
     if args.development and backend == 'starfish':
+        shutil.copy2(ROOT / 'build/direct-uri-probe', stage / 'direct-uri-probe')
         # Keep the loader's dynamic exports and version tables. The ordinary
         # SDK symbol table is useful for offline debugging only.
         runtime = stage / 'lib/libstdc++.so.6'
@@ -68,7 +69,6 @@ def main():
         subprocess.run([str(strip), '--strip-unneeded', str(runtime)], check=True)
         if subprocess.check_output(inspect_abi) != original_abi:
             raise SystemExit('Stripping changed the private C++ runtime ABI')
-        shutil.copy2(ROOT / 'build/direct-uri-probe', stage / 'direct-uri-probe')
         shutil.copy2(ROOT / 'build/libuxair-video-control.so', stage / 'lib/libuxair-video-control.so')
         go_root = pathlib.Path(subprocess.check_output(['go', 'env', 'GOROOT'], text=True).strip())
         for name in ('LICENSE', 'PATENTS'):
