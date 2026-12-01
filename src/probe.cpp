@@ -2,6 +2,7 @@
 #include "shell.h"
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <vector>
 #include <unistd.h>
 static bool read_frame(FILE *f, std::vector<unsigned char>& bytes) {
@@ -15,14 +16,14 @@ int main() {
     Shell shell;
     if (!shell.open()) return 1;
     shell.transparent();
-    FILE *v = fopen((app_directory()+"/test.avc").c_str(),"rb");
-    FILE *a = fopen((app_directory()+"/test.pcm").c_str(),"rb");
+    std::unique_ptr<FILE, decltype(&fclose)> v(fopen((app_directory()+"/test.avc").c_str(),"rb"), &fclose);
+    std::unique_ptr<FILE, decltype(&fclose)> a(fopen((app_directory()+"/test.pcm").c_str(),"rb"), &fclose);
     if (!v || !a) { fprintf(stderr,"[probe] Missing test media\n"); return 1; }
     Media media;
     if (!media.open(id,1280,720,true,48000)) return 1;
     std::vector<unsigned char> video, audio(480*4);
-    bool hv = read_frame(v,video);
-    size_t na = fread(audio.data(),1,audio.size(),a);
+    bool hv = read_frame(v.get(),video);
+    size_t na = fread(audio.data(),1,audio.size(),a.get());
     unsigned nv=0, nc=0; int64_t origin=0, deadline=now_ns()+25000000000LL;
     bool ok = true;
     while ((hv || na) && shell.pump() && now_ns()<deadline) {
@@ -34,15 +35,15 @@ int main() {
         if (r == FeedResult::Retry) { SDL_Delay(5); continue; }
         if (r == FeedResult::Error) { ok=false; break; }
         if (!origin) origin=now_ns()-pts;
-        if (is_video) { ++nv; hv=read_frame(v,video); }
-        else { ++nc; na=fread(audio.data(),1,audio.size(),a); }
+        if (is_video) { ++nv; hv=read_frame(v.get(),video); }
+        else { ++nc; na=fread(audio.data(),1,audio.size(),a.get()); }
     }
     media.eos();
     deadline=now_ns()+5000000000LL;
     while(!media.ended && !media.failed && now_ns()<deadline && shell.pump()) { media.tick(); SDL_Delay(10); }
     fprintf(stderr,"[probe] video=%u audio=%u rendered=%u playing=%d ended=%d failed=%d\n",nv,nc,media.frames.load(),int(media.playing),int(media.ended),int(media.failed));
     ok = ok && nv==450 && nc==1500 && media.playing && !media.failed;
-    media.close(); fclose(v); fclose(a);
+    media.close();
     fprintf(stderr,"[probe] result=%s\n",ok?"PASS":"FAIL");
     return ok?0:1;
 }

@@ -2,6 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build/tests
+cc -std=c11 -fsanitize=address,undefined -Isrc tests/ndl_probe_frames_test.c -o build/tests/ndl-probe-frames
+build/tests/ndl-probe-frames
 python3 tests/network_bounds_test.py
 python3 tests/ipk_permissions_test.py
 python3 tests/source_package_test.py

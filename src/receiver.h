@@ -75,6 +75,7 @@ struct Receiver {
     void enqueue(bool video, unsigned codec, uint64_t time, const uint8_t *data, int size, unsigned transport);
     void clear();
     void flush_audio_packets(unsigned transport);
+    size_t discard_queued_audio_before(uint64_t origin); // mutex held
     ReceiverDiagnostics diagnostics();
     ReceiverDiagnostics queue_snapshot();
     VideoTimingSample take_video_timing();

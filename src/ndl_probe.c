@@ -15,6 +15,7 @@
 #define _GNU_SOURCE    /* RTLD_DEFAULT */
 #define NDL_DIRECTMEDIA_API_VERSION 2
 #include <NDL_directmedia.h>
+#include "ndl_probe_frames.h"
 #include <SDL.h>
 #include <SDL_webOS.h>
 #include <libgen.h>
@@ -76,21 +77,33 @@ int main(int argc, char **argv) {
     const char *app_id = getenv("APPID") ? getenv("APPID") : "com.github.depius.uxair.ndlprobe";
     LOG("app %s, file %s, %dx%d @ %d fps, pts divisor %lld", app_id, file, width, height, fps, divisor);
 
+    if (fps <= 0 || fps > 44100 || divisor <= 0 || width <= 0 || height <= 0) {
+        LOG("invalid playback parameters");
+        return 1;
+    }
     FILE *f = fopen(file, "rb");
     if (!f) { LOG("cannot open %s", file); return 1; }
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    rewind(f);
+    long length = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    if (length <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+        LOG("cannot measure input");
+        fclose(f);
+        return 1;
+    }
+    size_t size = (size_t)length;
     unsigned char *data = malloc(size);
-    if (!data || fread(data, 1, size, f) != (size_t)size) { LOG("read failed"); return 1; }
+    if (!data || fread(data, 1, size, f) != size) {
+        LOG("read failed");
+        fclose(f);
+        free(data);
+        return 1;
+    }
     fclose(f);
-    /* offsets of the access unit delimiters (00 00 00 01 09) that start each frame */
-    size_t *at = malloc(sizeof *at * (size / 8 + 2)), n = 0;
-    for (long i = 0; i + 4 < size; ++i)
-        if (!data[i] && !data[i + 1] && !data[i + 2] && data[i + 3] == 1 && (data[i + 4] & 0x1f) == 9) at[n++] = i;
-    LOG("%ld bytes, %zu frames", size, n);
-    if (!n) { LOG("no access unit delimiters found (encode with aud=1)"); return 1; }
-    at[n] = size;
+    size_t first = ndl_probe_next_frame(data, size, 0);
+    size_t n = 0;
+    for (size_t frame = first; frame < size; frame = ndl_probe_next_frame(data, size, frame + 5))
+        ++n;
+    LOG("%zu bytes, %zu frames", size, n);
+    if (!n) { LOG("no access unit delimiters found (encode with aud=1)"); free(data); return 1; }
 
     setenv("EGL_PLATFORM", "wayland", 0);    /* as src/shell.cpp */
     setenv("XDG_RUNTIME_DIR", "/tmp/xdg", 0);
@@ -134,6 +147,7 @@ int main(int argc, char **argv) {
     /* one frame's worth of stereo S16 silence at 44.1 kHz */
     const unsigned silence_bytes = (unsigned)(44100 / fps) * 4;
     unsigned char *silence = calloc(1, silence_bytes);
+    if (!silence && audio == 1) { LOG("cannot allocate PCM silence"); NDL_DirectMediaQuit(); return 1; }
     int ok = 0, failed = 0, audio_failed = 0;
   for (int cycle = 1; cycle <= cycles; ++cycle) {
     r = NDL_DirectMediaLoad(&info, on_load);
@@ -144,6 +158,7 @@ int main(int argc, char **argv) {
         LOG("SetExportedWindow: %d", SDL_webOSSetExportedWindow(window_id, &src, &dst));
     } else LOG("SetArea(full screen): %d", NDL_DirectVideoSetArea(0, 0, 1920, 1080));
     double start = now_s();
+    size_t frame = first;
     for (size_t i = 0; i < per; ++i) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) if (e.type == SDL_QUIT) i = per;
@@ -151,7 +166,9 @@ int main(int argc, char **argv) {
         long long pts = (long long)(i * frame_s * 1e9) / divisor;
         if (audio == 1 && NDL_DirectAudioPlay(silence, silence_bytes, pts) && audio_failed++ < 5)
             LOG("frame %zu: AudioPlay failed %s", i, NDL_DirectMediaGetError());
-        r = NDL_DirectVideoPlay(&data[at[i]], (unsigned)(at[i + 1] - at[i]), pts);
+        size_t next = ndl_probe_next_frame(data, size, frame + 5);
+        r = NDL_DirectVideoPlay(data + frame, (unsigned)(next - frame), pts);
+        frame = next;
         if (r) { if (failed++ < 5) LOG("frame %zu: VideoPlay %d %s", i, r, NDL_DirectMediaGetError()); }
         else ++ok;
         if (i % fps == 0) {
@@ -170,5 +187,7 @@ int main(int argc, char **argv) {
     LOG("Quit: %d", NDL_DirectMediaQuit());
     if (window_id) SDL_webOSDestroyExportedWindow(window_id);
     SDL_Quit();
+    free(silence);
+    free(data);
     return failed ? 1 : 0;
 }

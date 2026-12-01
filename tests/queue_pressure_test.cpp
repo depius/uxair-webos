@@ -108,6 +108,25 @@ static void pressure_preserves_due_audio() {
     push(video_only,true,clock_ns);
     assert(video_only.resets.sources==8 && video_only.video_packets==Receiver::kPacketLimit);
 }
+static void retire_interleaved_audio() {
+    Receiver r;
+    r.audio_delay_ms=0;
+    for (unsigned i=1;i<=Receiver::kPacketLimit;++i) push(r,i%2==0,i);
+    r.set_mirror_audio_schedule(257,clock_ns);
+    assert(r.audio_before_origin==128 && r.dropped_packets==128);
+    assert(r.packets.size()==384 && r.bytes==384);
+    size_t index=0;
+    for (unsigned i=1;i<=Receiver::kPacketLimit;++i) {
+        if (i%2 && i<257) continue;
+        assert(r.packets[index++].timestamp==i);
+    }
+    r.flush_audio_packets(0);
+    assert(r.audio_epoch==1 && r.packets.size()==256 && r.bytes==256);
+    assert(r.video_packets==256 && r.video_bytes==256 && r.dropped_packets==128);
+    for (size_t i=0;i<r.packets.size();++i)
+        assert(r.packets[i].video && r.packets[i].timestamp==2*(i+1));
+}
+
 static void reset_coalescing() {
     Receiver r;
     r.audio_delay_ms=0;
@@ -152,6 +171,7 @@ int main() {
     soak(false);
     pressure();
     pressure_preserves_due_audio();
+    retire_interleaved_audio();
     reset_coalescing();
     puts("PASS: accelerated 60 FPS A/V and silent runs, timed audio pressure, reinitialization, FLUSH, duplicate resets and recovery");
 }

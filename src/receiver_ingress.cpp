@@ -57,13 +57,22 @@ void Receiver::set_mirror_audio_schedule(uint64_t origin,int64_t start) {
     }
     // These packets would be rejected by the main loop's negative-PTS check.
     // Remove them before the next decoder's first-feed wait.
-    for(auto i=packets.begin();i!=packets.end();) {
-        if(i->video || i->timestamp>=origin) { ++i; continue; }
-        bytes-=i->data.size();
-        i=packets.erase(i);
-        ++audio_before_origin;
-        ++dropped_packets;
-    }
+    const size_t removed=discard_queued_audio_before(origin);
+    audio_before_origin+=removed;
+    dropped_packets+=removed;
+}
+
+// Caller holds mutex. Zero removes every queued audio packet during FLUSH.
+// Compact the survivors once to preserve their relative order.
+size_t Receiver::discard_queued_audio_before(uint64_t origin) {
+    auto first_removed=std::remove_if(packets.begin(),packets.end(),[&](const Packet& p) {
+        if(p.video || (origin && p.timestamp>=origin)) return false;
+        bytes-=p.data.size();
+        return true;
+    });
+    const auto removed=size_t(packets.end()-first_removed);
+    packets.erase(first_removed,packets.end());
+    return removed;
 }
 Receiver::AudioPressure Receiver::relieve_audio_pressure(const Packet& incoming,int64_t now) {
     constexpr int64_t recent_video_feed_ns=1000000000LL;
@@ -198,10 +207,7 @@ void Receiver::flush_audio_packets(unsigned transport) {
     std::lock_guard<std::mutex> l(mutex);
     if(!ingress.accepts(transport,transport_epoch.load()))return;
     ++audio_epoch;
-    for(auto i=packets.begin();i!=packets.end();) {
-        if(!i->video) { bytes-=i->data.size(); i=packets.erase(i); }
-        else ++i;
-    }
+    discard_queued_audio_before(0);
     audio_flush=true;
     fprintf(stderr,"[session] audio-flush epoch=%u\n",audio_epoch.load());
 }

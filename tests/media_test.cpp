@@ -34,20 +34,37 @@ int main(int argc,char **argv) {
         if(noise.size()>5){noise[0]=noise[1]=noise[2]=0;noise[3]=1;noise[4]=0x67;}
         inspect_h264(noise.data(),noise.size());
     }
-    AudioDecoder decoder;std::vector<uint8_t> pcm;
-    uint8_t raw[]={0,0,0xff,0x7f,0,0x80,0,0};
-    assert(decoder.decode(1,raw,sizeof(raw),pcm)&&pcm==std::vector<uint8_t>(raw,raw+sizeof(raw)));
-    assert(!decoder.decode(1,raw,3,pcm));
-    assert(!decoder.decode(255,raw,sizeof(raw),pcm));
-    auto adts=file(argv[3]);size_t pos=0,total=0,packets=0;
+    AudioDecoder decoder;
+    const std::vector<uint8_t> raw={0,0,0xff,0x7f,0,0x80,0,0};
+    auto pcm=raw;
+    const auto* raw_storage=pcm.data();
+    assert(decoder.decode(1,pcm) && pcm==raw && pcm.data()==raw_storage);
+    pcm.resize(3);
+    assert(!decoder.decode(1,pcm));
+    for(unsigned invalid:{0u,9u,10u,255u}) assert(!decoder.decode(invalid,pcm));
+    auto adts=file(argv[3]);
+    size_t pos=0,total=0,packets=0;
+    std::vector<uint8_t> first_packet, first_pcm;
     while(pos+7<=adts.size()) {
         const uint8_t *p=adts.data()+pos;
         size_t len=((p[3]&3)<<11)|(p[4]<<3)|(p[5]>>5);
         size_t hdr=p[1]&1?7:9;assert(len>hdr&&pos+len<=adts.size());
-        assert(decoder.decode(4,p+hdr,len-hdr,pcm));
+        pcm.assign(p+hdr,p+len);
+        if (!packets) first_packet=pcm;
+        assert(decoder.decode(4,pcm));
+        if (!packets) first_pcm=pcm;
         assert(pcm.size()%4==0);total+=pcm.size()/4;++packets;pos+=len;
     }
-    assert(total>=44100&&total<47000&&packets>40);
+    assert(total>=44100&&total<47000&&packets>40 && !first_pcm.empty());
+    // Each compressed stream after a PCM interval must start with a clean
+    // transform history and sample clock, even without an intervening teardown.
+    for (unsigned session=0;session<64;++session) {
+        if (session%2) decoder.reset();
+        pcm=raw;
+        assert(decoder.decode(1,pcm) && pcm==raw);
+        pcm=first_packet;
+        assert(decoder.decode(4,pcm) && pcm==first_pcm);
+    }
     decoder.reset();
     printf("PASS: H.264 720p/1080p landscape/portrait, unsupported/malformed input, PCM and AAC-LC (%zu samples)\n",total);
 }

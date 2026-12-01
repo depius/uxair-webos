@@ -4,25 +4,28 @@
 #include <vector>
 struct AVCodecContext;
 struct SwrContext;
+struct AVFrame;
+struct AVPacket;
 class AudioDecoder {
 public:
+    AudioDecoder()=default;
+    AudioDecoder(const AudioDecoder&)=delete;
+    AudioDecoder& operator=(const AudioDecoder&)=delete;
     ~AudioDecoder();
-    bool decode(unsigned codec, const uint8_t *data, size_t size, std::vector<uint8_t>& pcm);
+    bool decode(unsigned codec, std::vector<uint8_t>& payload);
     bool decode_adts(const uint8_t *data, size_t size, std::vector<uint8_t>& pcm);
-    bool decode_mp4_aac(const uint8_t *data, size_t size, const uint8_t *config, size_t config_size,
-                        int rate, int channels, std::vector<uint8_t>& pcm);
     void reset();
 private:
     bool decode_packet(unsigned codec, const uint8_t *data, size_t size, std::vector<uint8_t>& pcm);
-    bool configure(unsigned codec, const uint8_t* asc=nullptr, size_t asc_size=0, int rate=0, int channels=0);
+    bool configure(unsigned codec);
     unsigned codec_ = 0;
-    int input_rate_=0, input_channels_=0;
+    AVPacket* packet_ = nullptr;
+    AVFrame* frame_ = nullptr;
     AVCodecContext *context_ = nullptr;
     SwrContext *resampler_ = nullptr;
 };
 
 #ifdef UXAIR_DIRECT_BUILD
-struct AVPacket;
 struct AVStream;
 struct HlsPcm {
     std::vector<uint8_t> data;

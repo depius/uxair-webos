@@ -911,30 +911,22 @@ int main(int argc,char **argv) {
             live_ingress_last=ingress;live_feed_last=feed;
             live_queue=receiver.queue_snapshot();live_rss_kb=process_rss_kb();last_live=now;
             if(opened && !ui_visible && !audio_only_playback && settings.diagnostics!=DiagnosticsMode::Off && pairing_pin.empty()) {
-                    std::vector<std::string> lines;
-                    if(audio_only_playback) {
-                        lines.push_back(std::string("AirPlay audio ")+audio_codec_name(receiver.last_audio_codec.load())+"  -  "+(media.playing?"Playing":media.ready?"Loaded":"Loading"));
-                        if(settings.diagnostics==DiagnosticsMode::Detailed) {
-                            lines.push_back("PCM output stereo 44.1 kHz  audio Feed "+std::to_string(media.feed_audio_accepted.load())+" accepted");
-                            lines.push_back("Audio queue "+std::to_string(live_queue.queue_packets)+" packets  "+fmt("%.1f",live_queue_ms)+" ms");
-                        }
-                    } else {
-                        lines.push_back(std::string(receiver.incoming_video_codec==2?"HEVC ":receiver.incoming_video_codec==1?"H.264 ":"Video ")+
-                            (observed_width?std::to_string(observed_width)+"x"+std::to_string(observed_height):"awaiting codec")+"  "+fmt("%.1f",live_incoming_fps)+" incoming FPS  "+
-                            (media.playing?"Playing":media.ready?"Loaded":"Loading"));
-                        if(settings.diagnostics==DiagnosticsMode::Detailed) {
-                            lines.push_back("Feed "+fmt("%.1f",live_feed_fps)+" FPS  Decoder callbacks "+fmt("%.1f",live_decoder_callbacks_fps)+"/s (not display FPS)");
-                            lines.push_back("Video queue "+std::to_string(live_queue.video_queue_packets)+"  Drops "+std::to_string(live_queue.dropped_video_frames)+"  Feed rejects "+std::to_string(media.feed_video_rejected.load()));
-                            lines.push_back("PTS "+fmt("%.1f",live_pts_fps)+" FPS  Queue "+fmt("%.1f",live_queue_ms)+" ms  Feed "+fmt("%.1f",live_feed_ms)+" ms");
-                            lines.push_back(std::string("Audio ")+audio_codec_name(receiver.last_audio_codec.load())+" -> PCM stereo 44.1k");
-                            lines.push_back("Starfish "+std::to_string(media.video_info_width.load())+"x"+std::to_string(media.video_info_height.load())+"  ACB "+std::to_string(media.acb_window_width.load())+"x"+std::to_string(media.acb_window_height.load())+"  reinit "+std::to_string(decoder_reinitializations));
-                        }
-                    }
-                    if(settings.diagnostics==DiagnosticsMode::Detailed)
-                        lines.push_back("RSS "+(live_rss_kb>=0?fmt("%.1f",live_rss_kb/1024.0)+" MiB":"N/A")+"  Session "+duration_text(uint64_t(std::max<int64_t>(0,now-session_started))/1000000));
-                    last_overlay_lines=lines;
-                    shell.overlay(last_overlay_lines);
-                    pairing_overlay_dirty=false;
+                std::vector<std::string> lines;
+                lines.push_back(std::string(receiver.incoming_video_codec==2?"HEVC ":receiver.incoming_video_codec==1?"H.264 ":"Video ")+
+                    (observed_width?std::to_string(observed_width)+"x"+std::to_string(observed_height):"awaiting codec")+"  "+fmt("%.1f",live_incoming_fps)+" incoming FPS  "+
+                    (media.playing?"Playing":media.ready?"Loaded":"Loading"));
+                if(settings.diagnostics==DiagnosticsMode::Detailed) {
+                    lines.push_back("Feed "+fmt("%.1f",live_feed_fps)+" FPS  Decoder callbacks "+fmt("%.1f",live_decoder_callbacks_fps)+"/s (not display FPS)");
+                    lines.push_back("Video queue "+std::to_string(live_queue.video_queue_packets)+"  Drops "+std::to_string(live_queue.dropped_video_frames)+"  Feed rejects "+std::to_string(media.feed_video_rejected.load()));
+                    lines.push_back("PTS "+fmt("%.1f",live_pts_fps)+" FPS  Queue "+fmt("%.1f",live_queue_ms)+" ms  Feed "+fmt("%.1f",live_feed_ms)+" ms");
+                    lines.push_back(std::string("Audio ")+audio_codec_name(receiver.last_audio_codec.load())+" -> PCM stereo 44.1k");
+                    lines.push_back("Starfish "+std::to_string(media.video_info_width.load())+"x"+std::to_string(media.video_info_height.load())+"  ACB "+std::to_string(media.acb_window_width.load())+"x"+std::to_string(media.acb_window_height.load())+"  reinit "+std::to_string(decoder_reinitializations));
+                }
+                if(settings.diagnostics==DiagnosticsMode::Detailed)
+                    lines.push_back("RSS "+(live_rss_kb>=0?fmt("%.1f",live_rss_kb/1024.0)+" MiB":"N/A")+"  Session "+duration_text(uint64_t(std::max<int64_t>(0,now-session_started))/1000000));
+                last_overlay_lines=std::move(lines);
+                shell.overlay(last_overlay_lines);
+                pairing_overlay_dirty=false;
             }
         }
         if((page==UiPage::History?(opened&&ui_visible&&last_ui==0):session_ui_redraw_due(opened,ui_visible,last_ui,now)) && (pairing_pin.empty() || pairing_changed)) {
@@ -1113,7 +1105,6 @@ int main(int argc,char **argv) {
         if(!opened && pending.video) {
             // Start on a random-access video frame. Pre-roll audio is intentionally
             // discarded, then both streams share this frame's remote NTP origin.
-            if(!pending.video) {have_pending=false;continue;}
             int64_t parse_begin=now_ns();
             const bool incoming_hevc=pending.codec==2;
             bool valid=false,keyframe=false;
@@ -1376,15 +1367,14 @@ int main(int argc,char **argv) {
             }
         }
         if(!pending.video && pending.codec!=0) {
-            std::vector<uint8_t> pcm;
             int64_t decode_start=now_ns();
-            if(!decoder.decode(pending.codec,pending.data.data(),pending.data.size(),pcm)) {
+            if(!decoder.decode(pending.codec,pending.data)) {
                 uint64_t elapsed=uint64_t(std::max<int64_t>(0,now_ns()-decode_start));++audio_decode_calls;audio_decode_ns+=elapsed;audio_decode_max_ns=std::max(audio_decode_max_ns,elapsed);
                 if(++decode_errors<=5)fprintf(stderr,"[audio] decode failure ct=%u\n",pending.codec);
                 have_pending=false;continue;
             }
             uint64_t decode_elapsed=uint64_t(std::max<int64_t>(0,now_ns()-decode_start));++audio_decode_calls;audio_decode_ns+=decode_elapsed;audio_decode_max_ns=std::max(audio_decode_max_ns,decode_elapsed);
-            pending.data.swap(pcm);pending.codec=0;
+            pending.codec=0;
             float volume=receiver.volume;
             if(volume<1) {
                 for(size_t i=0;i+1<pending.data.size();i+=2) {
