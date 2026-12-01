@@ -201,8 +201,8 @@ UsageSummary summarize_usage(const UsageStats& stats,UsagePeriod p,uint32_t toda
        !month_first_day(month==12?(year+1)*100+1:current+1,next,unused))return out;
     const int slots=p==UsagePeriod::ThisMonth?int(next-first):monthly?12:p==UsagePeriod::Days30?30:7;
     static const char *month_names[]={"January","February","March","April","May","June","July","August","September","October","November","December"};
-    if(p==UsagePeriod::ThisMonth)out.title=std::string("This month â€” ")+month_names[month-1]+" "+std::to_string(year);
-    else if(p==UsagePeriod::ThisYear)out.title="This year â€” "+std::to_string(year);
+    if(p==UsagePeriod::ThisMonth)out.title=std::string("This month — ")+month_names[month-1]+" "+std::to_string(year);
+    else if(p==UsagePeriod::ThisYear)out.title="This year — "+std::to_string(year);
     else out.title=usage_period_name(p);
     // Expired dates remain unavailable even if no session has triggered pruning yet.
     const uint32_t coverage=stats.daily_from_day?std::max(stats.daily_from_day,today>=364?today-364:0):0;
