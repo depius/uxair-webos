@@ -52,22 +52,35 @@ def desired_mode(member, archive, app_id):
     return 0o755 if archive == 'data.tar.gz' and name in executables else 0o644
 
 
+def checked_members(src, archive, app_id, check):
+    seen = set()
+    for member in src:
+        normalized = member.name.removeprefix('./').rstrip('/')
+        if normalized in seen:
+            raise ValueError('Duplicate package path')
+        seen.add(normalized)
+        mode = desired_mode(member, archive, app_id)
+        if check and member.mode != mode:
+            raise ValueError('Unsafe package mode: ' + member.name)
+        yield member, mode
+
+
 def process(data, app_id, check=False):
+    members = ar_members(data)
+    if check:
+        for name, _, payload in members[1:]:
+            with tarfile.open(fileobj=io.BytesIO(payload), mode='r:gz') as src:
+                for _ in checked_members(src, name, app_id, True):
+                    pass
+        return data
+
     result = bytearray(b'!<arch>\n')
-    for name, header, payload in ar_members(data):
+    for name, header, payload in members:
         if name != 'debian-binary':
             plain = io.BytesIO()
             with tarfile.open(fileobj=io.BytesIO(payload), mode='r:gz') as src, tarfile.open(fileobj=plain, mode='w', format=tarfile.GNU_FORMAT) as dst:
-                seen = set()
-                for original in src:
+                for original, mode in checked_members(src, name, app_id, False):
                     member = copy.copy(original)
-                    normalized = member.name.removeprefix('./').rstrip('/')
-                    if normalized in seen:
-                        raise ValueError('Duplicate package path')
-                    seen.add(normalized)
-                    mode = desired_mode(member, name, app_id)
-                    if check and member.mode != mode:
-                        raise ValueError('Unsafe package mode: ' + member.name)
                     member.mode = mode
                     dst.addfile(member, src.extractfile(original) if member.isfile() else None)
             payload = gzip.compress(plain.getvalue(), mtime=0)

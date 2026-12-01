@@ -27,6 +27,13 @@ class PlatformTest(unittest.TestCase):
                 package.main()
             self.assertEqual(result.exception.code, 2)
             self.assertFalse((Path(tmp) / 'build/app').exists())
+            build = Path(tmp) / 'build'
+            build.mkdir()
+            (build / 'media-backend.txt').write_text('starfish')
+            with self.assertRaises(SystemExit) as missing_variant:
+                package.main()
+            self.assertEqual(missing_variant.exception.code, 2)
+            self.assertFalse((build / 'app').exists())
 
     def test_supported_hosts_only(self):
         for system, machine, expected in [('Linux', 'x86_64', 'toolchain-linux-x86_64'),

@@ -8,6 +8,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parent.parent
 spec=importlib.util.spec_from_file_location('ipk_permissions',ROOT/'tools/ipk_permissions.py')
@@ -56,7 +57,8 @@ class IpkPermissionsTest(unittest.TestCase):
                 self.assertEqual(after[('data.tar.gz',app+'/lib/libstdc++.so.6')][0],0o755)
                 self.assertEqual(after[('control.tar.gz','control')][0],0o644)
                 self.assertEqual(after[('data.tar.gz','usr/palm/packages/'+app_id+'/packageinfo.json')][0],0o644)
-                self.assertEqual(p.process(fixed,app_id,True),fixed)
+                with patch.object(p.gzip, 'compress', side_effect=AssertionError('check rewrote the archive')):
+                    self.assertIs(p.process(fixed,app_id,True),fixed)
                 with self.assertRaises(ValueError):p.process(bytes(permissive),app_id,True)
 
     def test_unsafe_entries_rejected(self):

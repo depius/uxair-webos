@@ -7,6 +7,7 @@ on:
       - fix/pr10-b7-compatibility
       - codex/uxair-queue-disconnects
       - feature/direct-video-hls-1.4
+      - codex/optimization-1.4
   pull_request:
     branches:
       - main
@@ -37,19 +38,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes build-essential ffmpeg pkg-config libsdl2-dev libsdl2-ttf-dev libsdl2-image-2.0-0 fonts-dejavu-core libavcodec-dev libavutil-dev libswresample-dev libavformat-dev libplist-dev libcurl4-openssl-dev libssl-dev
       - name: Validate source and run sanitizer-backed tests
-        if: github.ref != 'refs/heads/feature/direct-video-hls-1.4'
+        if: ${{ !contains(fromJSON('["refs/heads/feature/direct-video-hls-1.4","refs/heads/codex/optimization-1.4"]'), github.ref) }}
         env:
           UBSAN_OPTIONS: halt_on_error=1
         run: |
           python3 tools/validate-metadata.py
           tools/test.sh
       - uses: actions/setup-go@7a3fe6cf4cb3a834922a1244abfce67bcef6a0c5 # v6.2.0
-        if: github.ref == 'refs/heads/feature/direct-video-hls-1.4'
+        if: contains(fromJSON('["refs/heads/feature/direct-video-hls-1.4","refs/heads/codex/optimization-1.4"]'), github.ref)
         with:
           go-version: '1.25.5'
           cache: false
       - name: Run native sanitizer and encrypted TCP suites
-        if: github.ref == 'refs/heads/feature/direct-video-hls-1.4'
+        if: contains(fromJSON('["refs/heads/feature/direct-video-hls-1.4","refs/heads/codex/optimization-1.4"]'), github.ref)
         env:
           UBSAN_OPTIONS: halt_on_error=1
           UXAIR_RUN_NATIVE_VIDEO_TEST: '1'
@@ -67,7 +68,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(github.ref == 'refs/heads/feature/direct-video-hls-1.4' && '[{"media":"starfish","platform":"webos3-4","maturity":"Direct Video Dev","variant":"development"}]' || github.ref == 'refs/heads/codex/uxair-queue-disconnects' && '[{"media":"starfish","platform":"webos3-4","maturity":"TEST"}]' || '[{"media":"starfish","platform":"webos3-4","maturity":"Stable"},{"media":"ndl","platform":"webos5plus","maturity":"Beta-Experimental"}]') }}
+        include: ${{ fromJSON(contains(fromJSON('["refs/heads/feature/direct-video-hls-1.4","refs/heads/codex/optimization-1.4"]'), github.ref) && '[{"media":"starfish","platform":"webos3-4","maturity":"Direct Video Dev","variant":"development"}]' || github.ref == 'refs/heads/codex/uxair-queue-disconnects' && '[{"media":"starfish","platform":"webos3-4","maturity":"TEST"}]' || '[{"media":"starfish","platform":"webos3-4","maturity":"Stable"},{"media":"ndl","platform":"webos5plus","maturity":"Beta-Experimental"}]') }}
     needs: native-tests
     # Both targets use the pinned Linux x86-64 SDK.
     # bootstrap.py selects the already checksum-pinned Linux x86-64 ARM SDK.
@@ -129,7 +130,7 @@ jobs:
           (cd dist && shasum -a 256 -c SHA256SUMS)
           cat dist/BUILD_COMMIT.txt dist/SHA256SUMS dist/ELF_REPORT.txt
       - name: Upload verified Direct Video development package
-        if: github.ref == 'refs/heads/feature/direct-video-hls-1.4' && matrix.variant == 'development'
+        if: matrix.variant == 'development'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: UxAir-1.4.0-dev-DirectVideo-Starfish
@@ -142,8 +143,31 @@ jobs:
             dist/IPK_REPORT.txt
           if-no-files-found: error
           retention-days: 30
+      - name: Save separate ARMv7 symbols and link maps
+        if: github.ref == 'refs/heads/codex/optimization-1.4'
+        run: |
+          sdk=.cache/arm-webos-linux-gnueabi_sdk-buildroot
+          mkdir -p dist/debug
+          for binary in uxair direct-uri-probe; do
+            "$sdk/bin/arm-webos-linux-gnueabi-objcopy" --only-keep-debug "build/$binary" "dist/debug/$binary.debug"
+            "$sdk/bin/arm-webos-linux-gnueabi-readelf" -SW "dist/debug/$binary.debug" | grep -F '.debug_line '
+            cp "build/$binary.map" dist/debug/
+          done
+          "$sdk/bin/arm-webos-linux-gnueabi-objcopy" --only-keep-debug "$sdk/arm-webos-linux-gnueabi/sysroot/usr/lib/libstdc++.so.6" dist/debug/libstdc++.so.6.debug
+          python3 tools/compare-arm-codegen.py > dist/debug/ARM_CODEGEN.tsv
+          cat dist/debug/ARM_CODEGEN.tsv
+          cp dist/BUILD_COMMIT.txt dist/debug/
+          (cd dist/debug && sha256sum *.debug *.map ARM_CODEGEN.tsv > SHA256SUMS)
+      - name: Upload separate ARMv7 debug files
+        if: github.ref == 'refs/heads/codex/optimization-1.4'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: UxAir-ARMv7-debug
+          path: dist/debug/
+          if-no-files-found: error
+          retention-days: 30
       - name: Record release hold
-        if: github.ref != 'refs/heads/codex/uxair-queue-disconnects' && github.ref != 'refs/heads/feature/direct-video-hls-1.4'
+        if: github.ref != 'refs/heads/codex/uxair-queue-disconnects' && matrix.variant != 'development'
         run: |
           echo "ARMv7 ${{ matrix.media }} verified; ordinary runs upload no IPK/source artifact. Explicit TEST dispatch is separate."
           echo "Release hold: publishing requires owner approval, exact-source checksums and final version verification."
