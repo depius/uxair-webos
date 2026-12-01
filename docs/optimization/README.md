@@ -8,6 +8,8 @@ The original [baseline run](https://github.com/depius/uxair-webos/actions/runs/4
 
 The baseline contains 295 tracked files and 5,921,552 Git blob bytes. Its 82 maintained C/C++ source and header files under `src/` contain 13,179 physical lines and 12,220 estimated non-comment lines. The test tree has 84 tracked files, the tools tree has 35 and the docs tree has 64. The per-file inventory records both text and binary bytes. The line and complexity measurements use lizard 1.17.31. Conditional branches and C++ lambdas affect its complexity estimates. [Per-file baseline](baseline-inventory.tsv) · [Inventory script](inventory.py)
 
+Of the baseline Git content, screenshots use 3,124,328 bytes, maintained native sources use 709,237 bytes and tracked assets use 790,033 bytes. The 2,705,823-byte marketing screenshot contributes to checkout size. Build staging packages selected runtime assets only. The generated QR bitmap is 498,222 bytes and the CA bundle is 200,116 bytes.
+
 | Largest native file | Physical lines | Main responsibilities |
 | --- | ---: | --- |
 | `src/main.cpp` | 1,464 | Launcher, receiver/UI coordination, mirror/audio pacing and teardown |
