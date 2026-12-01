@@ -98,7 +98,27 @@ int main() {
     std::ifstream saved(std::string(directory)+"/paired.keys");
     std::string stored;
     assert(std::getline(saved,stored) && stored==key);
-    unlink((std::string(directory)+"/paired.keys").c_str());
+    const std::string path = std::string(directory)+"/paired.keys";
+    const std::string replacement(44, 'B');
+    std::set<std::string> restarted;
+    for (unsigned i = 0; i < 128; ++i) {
+        const auto& expected = i % 2 ? replacement : key;
+        std::ofstream(path) << expected << '\n';
+        assert(load_pairing_keys(path, restarted));
+        assert(restarted.size() == 1 && restarted.count(expected));
+    }
+    // The existing writer's maximum-length snapshot is valid.
+    const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    {
+        std::ofstream full(path, std::ios::binary);
+        for (size_t i = 0; i < kMaxPairingKeys; ++i)
+            full << std::string(44, alphabet[i]) << (i % 2 ? "\r\n" : "\n");
+    }
+    assert(load_pairing_keys(path, restarted) && restarted.size() == kMaxPairingKeys);
+    std::ofstream(path, std::ios::app) << std::string(43, 'A') << "=\n";
+    assert(!load_pairing_keys(path, restarted) && restarted.size() == kMaxPairingKeys);
+    assert(unlink(path.c_str()) == 0);
+    assert(load_pairing_keys(path, restarted) && restarted.empty());
     rmdir(directory);
     std::puts("PASS: cancelled pairing, responsive UI during key persistence, callback completion and PIN dismissal");
 }

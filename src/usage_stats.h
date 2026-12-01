@@ -44,5 +44,4 @@ std::string usage_axis_label(uint64_t milliseconds,uint64_t unit_ms=0);
 uint64_t usage_chart_axis(uint64_t maximum);
 struct UsageBarHeights { int mirror=0,audio=0; };
 UsageBarHeights usage_bar_heights(uint64_t mirror,uint64_t audio,uint64_t axis,int plot_height);
-unsigned usage_mirror_percent(uint64_t mirror_ms,uint64_t audio_ms);
 const char *session_kind_name(SessionKind kind);

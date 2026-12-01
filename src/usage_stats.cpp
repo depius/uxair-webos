@@ -51,11 +51,6 @@ UsageBarHeights usage_bar_heights(uint64_t mirror,uint64_t audio,uint64_t axis,i
     out.audio=height-out.mirror;
     return out;
 }
-unsigned usage_mirror_percent(uint64_t mirror_ms,uint64_t audio_ms) {
-    if(!mirror_ms&&!audio_ms)return 0;
-    const long double total=static_cast<long double>(mirror_ms)+static_cast<long double>(audio_ms);
-    return static_cast<unsigned>(static_cast<long double>(mirror_ms)*100.0L/total+0.5L);
-}
 uint32_t usage_utc_day(uint64_t seconds) {
     uint64_t d=seconds/86400;return d>UINT32_MAX?UINT32_MAX:uint32_t(d);
 }

@@ -24,7 +24,7 @@ inline PairingRegistrationResult register_pairing_key(
     {
         std::lock_guard<std::mutex> state_lock(state_mutex);
         if (registered_keys.count(key)) return PairingRegistrationResult::AlreadyRegistered;
-        if (registered_keys.size() >= 64) return PairingRegistrationResult::LimitReached;
+        if (registered_keys.size() >= kMaxPairingKeys) return PairingRegistrationResult::LimitReached;
         snapshot.assign(registered_keys.begin(), registered_keys.end());
         path = directory + "/paired.keys";
     }

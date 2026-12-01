@@ -186,6 +186,19 @@ int main() {
     assert(retained.width==1280&&retained.height==720&&retained.max_fps==60);
     {std::ifstream bad(settings_path.c_str());std::string contents((std::istreambuf_iterator<char>(bad)),std::istreambuf_iterator<char>());assert(contents==corrupt_settings);}
 
+    {
+        std::ofstream full(settings_path,std::ios::binary);
+        full << "UXPLAY_SETTINGS_V1\r\nfps=30\r\n";
+        for (unsigned i=1; i<16; ++i) full << std::string(80,'#') << "\r\n";
+    }
+    assert(load_settings(settings_path,retained) && retained.max_fps==30);
+    {
+        std::ofstream oversized(settings_path,std::ios::app);
+        oversized << std::string(8192,'#');
+    }
+    retained.max_fps=60;
+    assert(!load_settings(settings_path,retained) && retained.max_fps==60);
+
     UsageStats usage;
     for(unsigned i=0;i<18;++i) {
         SessionSummary s;

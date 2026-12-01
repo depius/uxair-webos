@@ -188,10 +188,6 @@ void Receiver::clear() {
     audio_queue_residence.reset();
     last_video_arrival=0;
 }
-static bool valid_key(const char *p) {
-    if(!p || strlen(p)!=44) return false;
-    return strspn(p,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")==44;
-}
 bool Receiver::start(const std::string& dir, const Settings& settings) {
     AdvertisedCapabilities capabilities=advertised_capabilities(settings);
 #ifdef UXAIR_DIRECT_BUILD
@@ -208,8 +204,11 @@ bool Receiver::start(const std::string& dir, const Settings& settings) {
     directory=dir; mkdir(directory.c_str(),0700);
     std::ifstream audio_delay_file(directory+"/audio-delay-ms");int delay;
     if(audio_delay_file>>delay)audio_delay_ms=std::max(-1000,std::min(1000,delay));
-    std::ifstream f(directory+"/paired.keys");std::string line;
-    while(std::getline(f,line)) if(valid_key(line.c_str())) keys.insert(line);
+    if (!load_pairing_keys(directory+"/paired.keys",keys)) {
+        show("Could not read paired devices");
+        return false;
+    }
+    const size_t paired_at_start = keys.size();
     uint8_t mac[6];
     FILE *m=fopen((directory+"/device.id").c_str(),"rb");
     bool existing=m && fread(mac,1,6,m)==6;if(m) fclose(m);
@@ -314,9 +313,9 @@ bool Receiver::start(const std::string& dir, const Settings& settings) {
     };
     cb.display_pin=[](void *p,char *pin){Receiver& r=self(p);std::lock_guard<std::mutex> l(r.mutex);r.pairing.update_pin(pin?pin:"");r.message="Enter this code on your Apple device";};
     cb.passwd=[](void *,int *n)->const char *{*n=0;return nullptr;};
-    cb.check_register=[](void *p,const char *key)->bool{Receiver& r=self(p);std::lock_guard<std::mutex> l(r.mutex);return valid_key(key)&&r.keys.count(key);};
+    cb.check_register=[](void *p,const char *key)->bool{Receiver& r=self(p);std::lock_guard<std::mutex> l(r.mutex);return valid_pairing_key(key)&&r.keys.count(key);};
     cb.register_client=[](void *p,const char *,const char *key,const char *){
-        if(!valid_key(key)) return;
+        if(!valid_pairing_key(key)) return;
         Receiver& r=self(p);
         const int64_t began=now_ns();
         fprintf(stderr,"[pairing] register begin\n");
@@ -357,7 +356,7 @@ bool Receiver::start(const std::string& dir, const Settings& settings) {
             direct_strategy()==DirectStrategy::Auto?"auto":
             direct_strategy()==DirectStrategy::NativeUri?"native":"bufferstream");
 #endif
-    fprintf(stderr,"[receiver] UxAir ready port=%u, paired=%zu\n",port,keys.size());
+    fprintf(stderr,"[receiver] UxAir ready port=%u, paired=%zu\n",port,paired_at_start);
     return true;
 }
 void Receiver::adjust_audio_delay(int delta) {

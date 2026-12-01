@@ -75,5 +75,17 @@ int main(){
     assert(send("POST","/play",body)==200);assert(session.take(c)&&c.kind==DirectCommandKind::Play);
     session.connection_lost(999);assert(!session.take(c));session.connection_lost(123);assert(session.take(c)&&c.kind==DirectCommandKind::Stop);
     session.reset();close(sockets[0]);close(sockets[1]);
+    // Each legacy reverse worker owns a duplicate descriptor. A peer EOF
+    // after reset proves that the worker joined and released its duplicate.
+    for (unsigned i=0; i<128; ++i) {
+        int pair[2];
+        assert(socketpair(AF_UNIX,SOCK_STREAM,0,pair)==0);
+        assert(session.bind_reverse("session-A",pair[0],1000+i));
+        close(pair[0]);
+        session.reset();
+        char byte;
+        assert(recv(pair[1],&byte,1,MSG_DONTWAIT)==0);
+        close(pair[1]);
+    }
     puts("PASS: direct URL/plist parsing, session ownership, controls, bounded queue and concurrent snapshots");
 }

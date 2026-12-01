@@ -1,7 +1,8 @@
 #include "settings.h"
+#include "small_state_file.h"
 #include <cstdint>
 #include <cstdio>
-#include <fstream>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -78,15 +79,22 @@ const char *diagnostics_mode_name(DiagnosticsMode mode) {
     }
 }
 bool load_settings(const std::string& path, Settings& settings) {
-    std::ifstream in(path.c_str());
+    // Header, 16 setting lines of up to 80 bytes each, and their delimiters.
+    char bytes[sizeof("UXPLAY_SETTINGS_V1") + 16 * 82 + 2];
+    size_t count = 0;
+    if (read_small_state_file(path, bytes, count) != SmallStateRead::Loaded) return false;
+    std::istringstream in(std::string(bytes, count));
     std::string line;
-    if (!std::getline(in, line) || line != "UXPLAY_SETTINGS_V1") return false;
+    if (!std::getline(in, line)) return false;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line != "UXPLAY_SETTINGS_V1") return false;
     // Early UxAir settings files may omit codec and FPS; interpret those with
     // the historical safe profile instead of applying new factory defaults.
     Settings parsed;parsed.width=1280;parsed.height=720;parsed.codec=MirrorCodec::H264;parsed.max_fps=30;
     bool have_setting=false;
     unsigned lines = 0;
     while (std::getline(in, line) && ++lines <= 16) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.size() > 80) return false;
         if (line == "resolution=720p") { parsed.width=1280; parsed.height=720; have_setting=true; }
         else if (line == "resolution=1080p") { parsed.width=1920; parsed.height=1080; have_setting=true; }

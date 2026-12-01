@@ -20,10 +20,6 @@ int main() {
     assert(usage_axis_label(200)=="0.2 s");
     assert(usage_axis_label(900000)=="15 min");
     assert(usage_axis_label(5400000)=="1.5 h");
-    assert(usage_mirror_percent(0,0)==0);
-    assert(usage_mirror_percent(1,2)==33&&usage_mirror_percent(2,1)==67);
-    const unsigned mirror_pct=usage_mirror_percent(1234567,7654321);
-    assert(mirror_pct+(100-mirror_pct)==100);
 
     assert(usage_axis_label(0)=="0 s");
     assert(usage_axis_label(60000)=="1 min");
