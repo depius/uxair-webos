@@ -83,7 +83,7 @@ class DirectSession {
     bool stop_queued_=false;
     DirectOrigin pending_stop_origin_=DirectOrigin::None;
     unsigned lifecycle_records_=0, property_records_=0, control_connection_=0;
-    bool reverse_failed_=false, terminal_reported_=true, initial_paused_=false;
+    bool reverse_failed_=false, last_reverse_close_failed_=false, terminal_reported_=true, initial_paused_=false;
     unsigned backend_attempts_=0, backend_loads_=0, backend_failures_=0, backend_cancellations_=0, video_starts_=0, audio_starts_=0;
     DirectBackend pending_backend_=DirectBackend::None;
     bool frame_reported_=false, audio_reported_=false;

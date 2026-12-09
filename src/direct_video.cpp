@@ -416,7 +416,7 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
         command.kind=DirectCommandKind::Play;owner_=owner;controller_=controller;media_uuid_=std::move(item);
         play_connection_=command.encrypted?token:0;
         control_connection_=connection;
-        reverse_failed_=false;
+        reverse_failed_=last_reverse_close_failed_=false;
         terminal_reported_=false;
         initial_paused_=command.start_paused;
         command.generation=++generation_;command.origin=DirectOrigin::SenderPlay;
@@ -677,6 +677,7 @@ bool DirectSession::bind_encrypted_reverse(const std::string& owner,const std::s
     owner_=owner;
     controller_=controller;
     encrypted_reverse_=token;
+    last_reverse_close_failed_=false;
     events_.clear();
     last_request_ms_=direct_now_ms();
     if(live_media(snapshot_.state)) event_locked(snapshot_.state);
@@ -710,7 +711,8 @@ void DirectSession::connection_lost(uintptr_t token,bool reverse_failure) {
         if(lifecycle_records_++<64)
             fprintf(stderr,"[direct-session] stage=transport-closed role=reverse generation=%llu play-conn=%u failure=%d\n",
                     (unsigned long long)generation_,control_connection_,int(reverse_failure));
-        reverse_failed_|=reverse_failure;
+        reverse_failed_|=reverse_failure; // Cumulative terminal diagnostic.
+        last_reverse_close_failed_=reverse_failure;
         encrypted_reverse_=0;
         events_.clear();
         if(!play_connection_ && snapshot_.state!=DirectState::Loading &&
@@ -773,7 +775,7 @@ bool DirectSession::check_timeout(int64_t now_ms) {
     // whose video is still presenting. Use the actual frame callback time;
     // neither a queued feed nor a stale snapshot is proof of ongoing playback.
     const auto& s=snapshot_;
-    if(reverse_failed_ && !controller_.empty() && play_connection_ &&
+    if(last_reverse_close_failed_ && !controller_.empty() && play_connection_ &&
        s.state==DirectState::Playing && s.backend==DirectBackend::Bufferstream &&
        s.backend_running && s.frame_observed && s.frame_age_ms>=0 &&
        s.sampled_ms>s.frame_age_ms && s.sampled_ms<=now_ms &&

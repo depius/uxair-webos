@@ -5,9 +5,9 @@
 // Replay the session/timer boundary. No sender, network, decoder or sleeps.
 static void direct_idle_after_reverse_loss() {
     enum Case { HealthyThenStalled, Paused, Loading, NoFrame, NotRunning,
-                OtherGeneration, PendingStop, LostPlay, NoReverseFailure, Legacy };
+                OtherGeneration, PendingStop, LostPlay, NoReverseFailure, ReboundClean, ReboundFailed, Legacy };
     for(Case which : {HealthyThenStalled, Paused, Loading, NoFrame, NotRunning,
-                      OtherGeneration, PendingStop, LostPlay, NoReverseFailure, Legacy}) {
+                      OtherGeneration, PendingStop, LostPlay, NoReverseFailure, ReboundClean, ReboundFailed, Legacy}) {
         DirectSession session;
         const std::string owner="test-owner", controller(32,'x');
         const bool authenticated=which!=Legacy;
@@ -24,6 +24,10 @@ static void direct_idle_after_reverse_loss() {
         const auto gen=cmd.generation;
         const auto now=cmd.admitted_ms+40000;
         if(authenticated && which!=NoReverseFailure) session.connection_lost(reverse,true);
+        if(which==ReboundClean || which==ReboundFailed) {
+            assert(session.bind_encrypted_reverse(owner,controller,reverse+1));
+            session.connection_lost(reverse+1,which==ReboundFailed);
+        }
         DirectSnapshot s;
         s.generation=gen;
         s.decoder_generation=1;
@@ -44,7 +48,7 @@ static void direct_idle_after_reverse_loss() {
             assert(!session.check_timeout(now));
             assert(session.take(cmd) && cmd.origin==DirectOrigin::SenderDisconnect);
         } else {
-            if(which==HealthyThenStalled) {
+            if(which==HealthyThenStalled || which==ReboundFailed) {
                 assert(!session.check_timeout(now) && !session.take(cmd));
                 // No newer observation. A once-healthy frame cannot renew a lease.
                 assert(!session.check_timeout(now+29908));
