@@ -411,7 +411,11 @@ with tempfile.TemporaryDirectory(prefix='uxair-fmp4-') as folder:
     (root / 'repeat-audio-clock.ts').write_bytes(repeat_audio_pes_clock(first_ts))
     playlist('repeat-audio-clock', entry('repeat-audio-clock.ts'))
     playlist('first-fragment-gone', init('clip/init.mp4') + entry('gone.m4s'))
-    for case, uri in [('missing-playlist', 'absent.m3u8'), ('missing-init', 'missing-init.m3u8'),
+    playlist('missing-ranged-init', '#EXT-X-MAP:URI="absent.mp4",BYTERANGE="64@0"\n' + entry('clip/part0.m4s'))
+    playlist('gone-ranged-fragment', init('clip/init.mp4') + '#EXTINF:2,\n#EXT-X-BYTERANGE:64@0\ngone.m4s\n')
+    for case, uri in [('missing-map-range', 'missing-ranged-init.m3u8'), ('gone-fragment-range', 'gone-ranged-fragment.m3u8'),
+                      ('bad-range', 'bad-range-response.m3u8'),
+                      ('missing-playlist', 'absent.m3u8'), ('missing-init', 'missing-init.m3u8'),
                       ('gone-fragment', 'first-fragment-gone.m3u8'), ('forbidden', 'expired')]:
         master('startup-' + case, ranked(uri, avc + ',mp4a.40.2', '1920x1080'), h264)
     master('phase46-uhd', av1,

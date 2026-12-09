@@ -43,6 +43,7 @@ struct WriteBuffer {
     bool exceeded=false;
     HlsRange range;
     bool range_seen=false, range_match=false, other_encoding=false;
+    bool missing_range_resource=false;
     long http=0;
 };
 static size_t range_header(char *data,size_t size,size_t n,void *ptr){
@@ -76,6 +77,11 @@ static size_t range_header(char *data,size_t size,size_t n,void *ptr){
         const auto last=line.find_last_not_of(" \t\r\n");
         if (first==std::string::npos||last<first||strcasecmp(line.substr(first,last-first+1).c_str(),"identity"))
             b.other_encoding=true;
+    } else if ((line=="\r\n" || line=="\n") && (b.http==404 || b.http==410)) {
+        // Stop at the end of the origin response headers. A missing ranged
+        // object can have an HTML error body; it must never be treated as media.
+        b.missing_range_resource=true;
+        return 0;
     } else if ((line=="\r\n" || line=="\n") && b.http>=200 && b.http<300 &&
                (b.http!=206 || !b.range_match || b.other_encoding)) {
         return 0;
@@ -202,6 +208,9 @@ HlsFetch HlsRelay::fetch(const std::string& uri,size_t limit,bool manifest,HlsRa
         curl_slist_free_all(cookies);
         curl_easy_cleanup(curl);++requests;trace(manifest?"manifest-fetch":"segment-fetch",int(code),status);
         if(auth){result.status=int(status);break;}
+        if(code==CURLE_WRITE_ERROR && buffer.missing_range_resource && (status==404 || status==410)) {
+            result.status=int(status); break;
+        }
         if(code!=CURLE_OK){
             result.limit_exceeded=buffer.exceeded||code==CURLE_FILESIZE_EXCEEDED;
             result.range_rejected=range.length&&status!=0&&(status!=206||!buffer.range_match||buffer.other_encoding||buffer.data.size()!=range.length);
