@@ -177,6 +177,9 @@ class FixtureServer(http.server.SimpleHTTPRequestHandler):
             self.send_header('Location', '/av1/media.m3u8')
             self.end_headers()
             return
+        if url.path == '/gone.m4s':
+            self.send_error(410)
+            return
         if url.path in ('/expired', '/unauthorized'):
             self.send_error(403 if url.path == '/expired' else 401)
             return
@@ -379,6 +382,10 @@ with tempfile.TemporaryDirectory(prefix='uxair-fmp4-') as folder:
     # variant is AVC, but its height exceeds this Direct Video path's limit.
     master('actual-avc-format-fallback', av1,
            ranked('tall-avc/media.m3u8', avc + ',mp4a.40.2', '1920x1080'), h264)
+    playlist('first-fragment-gone', init('clip/init.mp4') + entry('gone.m4s'))
+    for case, uri in [('missing-playlist', 'absent.m3u8'), ('missing-init', 'missing-init.m3u8'),
+                      ('gone-fragment', 'first-fragment-gone.m3u8'), ('forbidden', 'expired')]:
+        master('startup-' + case, ranked(uri, avc + ',mp4a.40.2', '1920x1080'), h264)
     master('phase46-uhd', av1,
            ranked('uhd/media.m3u8', 'hvc1.1.6.L150.B0,mp4a.40.2', '3840x2160', peak=4000000))
     master('phase46-quality', av1, h264,

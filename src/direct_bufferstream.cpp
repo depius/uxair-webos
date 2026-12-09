@@ -147,12 +147,21 @@ void DirectBufferstream::download(DirectCommand play) {
                 try_alternate=true;
                 return true;
             };
+            const auto retry_missing=[&](const HlsFetch& f,DirectError error) {
+                // Only an explicit missing resource before the first queued job.
+                // Do not probe alternate origins on auth, TLS or policy errors.
+                return (f.status==404||f.status==410) && retry_variant(error,"not-probed");
+            };
             for (unsigned level = 0; ; ++level) {
                 download_stage_ = DirectStage::ManifestFetch;
                 const auto manifest = network_.fetch(play.uri,256*1024,true,{},attempt?"alternate-media":level?"variant-media":"entry");
                 if (cancelled_) return;
                 download_http_=manifest.http_status;
-                if (manifest.status != 200) { download_error_ = fetch_error(manifest); return; }
+                if (manifest.status != 200) {
+                    const auto error=fetch_error(manifest);
+                    if(retry_missing(manifest,error)) break;
+                    download_error_=error; return;
+                }
                 download_stage_ = DirectStage::PlaylistParse;
                 const auto parsed = direct_parse_playlist(manifest.data, manifest.url, playlist);
                 const char* type = !playlist.variants.empty() || parsed == DirectError::PlaylistVariant ||
@@ -224,7 +233,10 @@ void DirectBufferstream::download(DirectCommand play) {
                         fprintf(stderr,"[direct-hls] stage=init-segment generation=%llu map=%u bytes=%zu range=%d reason=%s\n",
                                 (unsigned long long)play.generation,segment->init,response.data.size(),
                                 int(map.range.length!=0),direct_error_name(error));
-                    if(error!=DirectError::None){download_error_=error;return;}
+                    if(error!=DirectError::None){
+                        if(!prepared && retry_missing(response,error)) break;
+                        download_error_=error; return;
+                    }
                     boundary|=prepared&&init!=response.data;
                     init.swap(response.data);
                     loaded_map=segment->init;
@@ -248,7 +260,11 @@ void DirectBufferstream::download(DirectCommand play) {
                 const auto response = network_.fetch(segment->url, 8 * 1024 * 1024,false,segment->range);
                 if (cancelled_) return;
                 download_http_=response.http_status;
-                if (response.status != 200) { download_error_ = fetch_error(response); return; }
+                if (response.status != 200) {
+                    const auto error=fetch_error(response);
+                    if(!prepared && retry_missing(response,error)) break;
+                    download_error_=error; return;
+                }
                 download_stage_ = DirectStage::SegmentDemux;
                 std::unique_ptr<Job> job(new Job);
                 const auto next=segment+1;

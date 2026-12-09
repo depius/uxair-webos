@@ -497,6 +497,10 @@ static void fmp4_samples(const std::string& base) {
     run("/phase46-avc.m3u8", DirectError::None, 1);
     run("/tall-avc/media.m3u8", DirectError::H264Format, 0);
     run("/actual-avc-format-fallback.m3u8", DirectError::None, 1);
+    run("/startup-missing-playlist.m3u8", DirectError::None, 1);
+    run("/startup-missing-init.m3u8", DirectError::None, 1);
+    run("/startup-gone-fragment.m3u8", DirectError::None, 1);
+    run("/startup-forbidden.m3u8", DirectError::HttpForbidden, 0);
     run("/phase46-unknown.m3u8", DirectError::None, 1);
     run("/phase46-exhausted.m3u8", DirectError::VideoCodec, 0);
     run("/boundary.m3u8", DirectError::None, 2);

@@ -215,10 +215,13 @@ HlsFetch HlsRelay::fetch(const std::string& uri,size_t limit,bool manifest,HlsRa
             current=std::move(resolved);
             continue;
         }
+        // A missing object is not a malformed byte-range response. Preserve
+        // the HTTP result so a pre-play rendition probe can try another URL.
+        if(status==404||status==410){result.status=int(status);break;}
         if(range.length && (status!=206||!buffer.range_match||buffer.other_encoding||buffer.data.size()!=range.length)){
             result.range_rejected=true;break;
         }
-        if(!range.length&&status!=200){result.status=status==404?404:502;break;}
+        if(!range.length&&status!=200){result.status=502;break;}
         result.status=200;result.data.swap(buffer.data);result.url=current;bytes+=result.data.size();return result;
     }
     if(sender_manifest&&manifest&&running_&&(result.status==403||result.status==404)){auto playlist=sender_manifest(uri);if(!playlist.empty()&&playlist.size()<=manifest_limit){result.status=200;result.data=playlist;result.url=uri;result.type="application/vnd.apple.mpegurl";return result;}}
