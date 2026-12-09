@@ -1142,13 +1142,23 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
             const AVRational sample_time = {1, adts.sample_rate};
             // MPEG-TS timestamps the PES. Splitting ADTS access units can leave
             // subsequent frames without a timestamp until the next PES anchor.
+            const int prior_anchor_samples = audio_samples;
             if (packet.pts != AV_NOPTS_VALUE) {
                 audio_pts_anchor = av_rescale_q(packet.pts, stream.time_base, ns);
                 audio_samples = 0;
             }
             if (audio_pts_anchor == AV_NOPTS_VALUE) return timestamp_error(false, "missing-anchor");
             unit.pts_ns = unit.dts_ns = audio_pts_anchor + av_rescale_q(audio_samples, sample_time, ns);
-            if (unit.pts_ns <= last_audio_pts) return timestamp_error(false, "presentation-order");
+            if (unit.pts_ns <= last_audio_pts) {
+                // Capture only clocks, once on failure. Never log the source URL or media.
+                fprintf(stderr,"[direct-timeline] track=audio reason=ts-presentation-order previous-pts-ns=%lld "
+                        "current-pts-ns=%lld anchor-present=%d anchor-raw-pts=%lld timebase=%d/%d "
+                        "prior-anchor-samples=%d sample-rate=%d\n",
+                        (long long)last_audio_pts,(long long)unit.pts_ns,int(packet.pts!=AV_NOPTS_VALUE),
+                        (long long)(packet.pts!=AV_NOPTS_VALUE?packet.pts:0),stream.time_base.num,
+                        stream.time_base.den,prior_anchor_samples,adts.sample_rate);
+                return timestamp_error(false, "presentation-order");
+            }
             last_audio_pts = unit.pts_ns;
             audio_samples += 1024;
             unit.duration_ns = av_rescale_q(1024, sample_time, ns);

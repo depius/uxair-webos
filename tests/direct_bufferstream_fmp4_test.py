@@ -125,6 +125,29 @@ def repeat_last_video_sample(source, second_index=3):
     return head + box(b'mdat', packet) + second[second.index(b'moof')-4:]
 
 
+def repeat_audio_pes_clock(source):
+    """Repeat one AAC PES clock in an otherwise unchanged generated clear TS."""
+    data = bytearray(source.read_bytes())
+    first_pts = None
+    for start in range(0, len(data), 188):
+        assert data[start] == 0x47
+        if not data[start + 1] & 0x40 or not data[start + 3] & 0x10:
+            continue
+        p = start + 4
+        if data[start + 3] & 0x20:
+            p += 1 + data[p]
+        if (p + 14 > start + 188 or data[p:p + 3] != b'\x00\x00\x01' or
+                not 0xc0 <= data[p + 3] <= 0xdf or data[p + 7] >> 6 != 2):
+            continue
+        if first_pts is None:
+            first_pts = data[p + 9:p + 14]
+        else:
+            assert first_pts != data[p + 9:p + 14]
+            data[p + 9:p + 14] = first_pts
+            return data
+    raise AssertionError('generated AAC transport stream has fewer than two PTS anchors')
+
+
 def aac_sample(root, profile, fixture, digest):
     source = root / (profile + '.mp4')
     local = os.environ.get('UXAIR_AAC_FIXTURES')
@@ -382,6 +405,11 @@ with tempfile.TemporaryDirectory(prefix='uxair-fmp4-') as folder:
     # variant is AVC, but its height exceeds this Direct Video path's limit.
     master('actual-avc-format-fallback', av1,
            ranked('tall-avc/media.m3u8', avc + ',mp4a.40.2', '1920x1080'), h264)
+    ts_audio = root / 'audio-clock'
+    generate(ts_audio, 32000, 2, container='mpegts')
+    first_ts = next(ts_audio.glob('*.ts'))
+    (root / 'repeat-audio-clock.ts').write_bytes(repeat_audio_pes_clock(first_ts))
+    playlist('repeat-audio-clock', entry('repeat-audio-clock.ts'))
     playlist('first-fragment-gone', init('clip/init.mp4') + entry('gone.m4s'))
     for case, uri in [('missing-playlist', 'absent.m3u8'), ('missing-init', 'missing-init.m3u8'),
                       ('gone-fragment', 'first-fragment-gone.m3u8'), ('forbidden', 'expired')]:
@@ -480,6 +508,9 @@ with tempfile.TemporaryDirectory(prefix='uxair-fmp4-') as folder:
     assert re.search(r'aac-rate=44100 .*timestamps=valid .*fragments=2', checked.stdout)
     assert 'stage=manifest-cancelled' in checked.stdout and 'stage=replace-completed' in checked.stdout
     assert re.search(r'stage=variant-init .*codec=av1 reason=unsupported-video-codec', checked.stdout)
+    assert re.search(r'track=audio reason=ts-presentation-order previous-pts-ns=\d+ current-pts-ns=\d+ '
+                     r'anchor-present=1 anchor-raw-pts=\d+ timebase=1/90000 prior-anchor-samples=[1-9]\d* '
+                     r'sample-rate=32000', checked.stdout)
     assert 'stage=variant-alias' in checked.stdout
     assert 'action=drop-identical-video-sample' in checked.stdout
     assert re.search(r'reason=backward-dts .*gap-ns=-3333333[34]', checked.stdout)
