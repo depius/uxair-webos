@@ -1,4 +1,5 @@
 #include "direct_wire_shapes.h"
+#include "direct_reply_shape.h"
 #include <assert.h>
 
 static void envelope_shape(void) {
@@ -58,6 +59,12 @@ static void media_array_shape(void) {
 }
 
 int main(void) {
+    // Benign prefixes only: classification never inspects a route or reports its contents.
+    assert(!strcmp(uxair_reverse_prefix_shape((const unsigned char *)"HTTP/1.1 200 OK", 15, 0), "http-version-prefix"));
+    assert(!strcmp(uxair_reverse_prefix_shape((const unsigned char *)"RTSP/1.0 200 OK", 15, 0), "rtsp-version-prefix"));
+    assert(!strcmp(uxair_reverse_prefix_shape((const unsigned char *)"GET /private-path", 17, 0), "request-method-prefix"));
+    assert(!strcmp(uxair_reverse_prefix_shape((const unsigned char *)"H", 1, 0), "short-unclassified"));
+    assert(!strcmp(uxair_reverse_prefix_shape((const unsigned char *)"body", 4, 20), "prior-fragment"));
     envelope_shape();
     media_array_shape();
     puts("PASS: bounded AirPlay envelope and binary-plist trace shapes redact data");

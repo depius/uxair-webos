@@ -1,4 +1,5 @@
 /* Included after the native Direct Video dispatcher in the development receiver. */
+#include "direct_reply_shape.h"
 
 int uxair_video_cipher_pending(void *opaque) {
     const raop_conn_t *conn = opaque;
@@ -185,13 +186,13 @@ int uxair_video_cipher_service(void *opaque,int fd) {
     return 0;
 }
 
-static int uxair_reverse_ack_rejected(const raop_conn_t *conn, const char *reason) {
+static int uxair_reverse_ack_rejected(const raop_conn_t *conn, const char *reason, const char *shape) {
     const uxair_crypto_t *crypto=&conn->video_crypto;
     const char *parser=crypto->request ? http_request_get_error_name(crypto->request) : NULL;
     fprintf(stderr,"[reverse-channel] conn=%u ack=rejected reason=%s event=%u generation=%llu outstanding=%d "
-            "parser=%s prefix-bytes=%zu record=%u\n",conn->wire_id,reason,crypto->reverse_sequence,
+            "parser=%s prefix-bytes=%zu record=%u prefix-shape=%s\n",conn->wire_id,reason,crypto->reverse_sequence,
             (unsigned long long)crypto->reverse_generation,crypto->reverse_ack_ms!=0,
-            parser?parser:"none",crypto->http_bytes,crypto->received);
+            parser?parser:"none",crypto->http_bytes,crypto->received,shape);
     return -4;
 }
 
@@ -215,19 +216,20 @@ static int uxair_encrypted_http(void *opaque, const unsigned char *data, size_t 
         if (chunk > n) chunk = n;
         http_request_add_data(request, (const char *)data, (int)chunk);
         if (http_request_has_error(request))
-            return crypto->reverse ? uxair_reverse_ack_rejected(conn,uxair_reply_rejection(request)) : -4;
+            return crypto->reverse ? uxair_reverse_ack_rejected(conn,uxair_reply_rejection(request),
+                    uxair_reverse_prefix_shape(data,chunk,crypto->http_bytes)) : -4;
         if (!http_request_is_complete(request)) {
             crypto->http_bytes += chunk;
             if (crypto->http_bytes < limit) return 0;
-            return crypto->reverse ? uxair_reverse_ack_rejected(conn,"header-limit") : -4;
+            return crypto->reverse ? uxair_reverse_ack_rejected(conn,"header-limit","not-inspected") : -4;
         }
         const int consumed = uxair_request_consumed(request);
         if (consumed <= 0 || (size_t)consumed > chunk)
-            return crypto->reverse ? uxair_reverse_ack_rejected(conn,"parser-length") : -4;
+            return crypto->reverse ? uxair_reverse_ack_rejected(conn,"parser-length","not-inspected") : -4;
         if (crypto->reverse) {
             const char *session = http_request_get_header(request,"X-Apple-Session-ID");
             if (session && strcmp(session,conn->video_pair_owner))
-                return uxair_reverse_ack_rejected(conn,"session-mismatch");
+                return uxair_reverse_ack_rejected(conn,"session-mismatch","not-inspected");
             if (crypto->reverse_ack_ms) {
                 if (crypto->reverse_sequence<=16)
                     fprintf(stderr,"[reverse-channel] conn=%u ack=accepted fragmented=%d event=%u generation=%llu outstanding=0\n",
@@ -238,7 +240,7 @@ static int uxair_encrypted_http(void *opaque, const unsigned char *data, size_t 
             } else {
                 // A well-formed authenticated reply without a pending event
                 // is advisory. It never acknowledges a later queued event.
-                if (++crypto->reverse_extra_acks>4) return uxair_reverse_ack_rejected(conn,"extra-ack-limit");
+                if (++crypto->reverse_extra_acks>4) return uxair_reverse_ack_rejected(conn,"extra-ack-limit","not-inspected");
                 if (crypto->reverse_sequence<=16)
                     fprintf(stderr,"[reverse-channel] conn=%u ack=ignored reason=no-event-outstanding event=%u generation=%llu outstanding=0\n",
                             conn->wire_id,crypto->reverse_sequence,(unsigned long long)crypto->reverse_generation);
