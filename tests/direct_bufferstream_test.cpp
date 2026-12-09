@@ -505,6 +505,7 @@ static void fmp4_samples(const std::string& base) {
     run("/startup-missing-map-range.m3u8", DirectError::None, 1);
     run("/startup-gone-fragment-range.m3u8", DirectError::None, 1);
     run("/startup-bad-range.m3u8", DirectError::RangeResponse, 0);
+    run("/startup-late-missing.m3u8", DirectError::FetchFailed, 1);
     run("/startup-forbidden.m3u8", DirectError::HttpForbidden, 0);
     run("/phase46-unknown.m3u8", DirectError::None, 1);
     run("/phase46-exhausted.m3u8", DirectError::VideoCodec, 0);
