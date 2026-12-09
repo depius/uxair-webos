@@ -705,6 +705,7 @@ int main(int argc,char **argv) {
                 direct_tick=now;
                 const bool abort=stop || action==Action::Back || action==Action::Exit || action==Action::Quit;
                 auto status=abort?direct_player.snapshot():direct_player.tick(now);
+                status.sampled_ms=now/1000000;
                 status.active_ms=direct_play_ms;
                 status.natural_end=!abort&&status.state==DirectState::Ended;
                 if(abort ||

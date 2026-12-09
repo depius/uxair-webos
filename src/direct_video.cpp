@@ -766,8 +766,18 @@ bool DirectSession::check_timeout(int64_t now_ms) {
         stop_locked(DirectOrigin::SenderDisconnect);
         return true;
     }
+    constexpr int64_t idle_ms=30000;
     if(reverse_running_||(!controller_.empty()&&(!play_connection_||encrypted_reverse_))||
-       last_request_ms_==0||now_ms-last_request_ms_<30000) return false;
+       last_request_ms_==0||now_ms-last_request_ms_<idle_ms) return false;
+    // A failed reverse socket is not a request to stop an authenticated owner
+    // whose video is still presenting. Use the actual frame callback time;
+    // neither a queued feed nor a stale snapshot is proof of ongoing playback.
+    const auto& s=snapshot_;
+    if(reverse_failed_ && !controller_.empty() && play_connection_ &&
+       s.state==DirectState::Playing && s.backend==DirectBackend::Bufferstream &&
+       s.backend_running && s.frame_observed && s.frame_age_ms>=0 &&
+       s.sampled_ms>s.frame_age_ms && s.sampled_ms<=now_ms &&
+       now_ms-(s.sampled_ms-s.frame_age_ms)<idle_ms) return false;
     stop_locked(DirectOrigin::ReceiverTimeout);
     last_request_ms_=0;
     return true;

@@ -46,6 +46,7 @@ struct DirectSnapshot {
     bool audio_enabled=false;
     double loaded_start=0, loaded_end=0;
     uint64_t decoder_generation=0;
+    int64_t sampled_ms=0; // Monotonic time at which frame_age_ms was measured.
     int64_t frame_age_ms=-1, feed_age_ms=-1, active_ms=0;
     const char *codec="unknown", *container="unknown";
     int upstream_http=0;

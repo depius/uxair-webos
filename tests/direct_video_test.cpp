@@ -1,4 +1,5 @@
 #include "direct_video.h"
+#include "direct_timeout_cases.h"
 #include <plist/plist.h>
 #include <cassert>
 #include <thread>
@@ -10,6 +11,7 @@
 #include <future>
 static std::string body="Content-Location: https://media.example/vod/master.m3u8?token=PRIVATE\r\nStart-Position: 0\r\n";
 int main(){
+    direct_idle_after_reverse_loss();
     for(const char *uri:{"file:///etc/passwd","http://127.0.0.1/a","http://127.1/a","http://169.254.1.1/a","http://user:pass@example.com/a","http://[::1]/a","http://0/a","http://example.com/\nsecret","http:///a","http://example.com:0/a"})assert(!direct_uri_valid(uri));
     assert(direct_uri_valid("http://192.168.1.50/video.m3u8"));
     assert(direct_uri_valid("https://example.com/video.m3u8?token=x"));
