@@ -232,6 +232,7 @@ with tempfile.TemporaryDirectory(prefix='uxair-fmp4-') as folder:
     generate(root / 'long', 44100, 94, size='640x480')
     generate(root / 'main10', 44100, 2, codec='main10')
     generate(root / 'av1', 44100, 2, codec='av1')
+    generate(root / 'tall-avc', 44100, 1, size='640x1120')
     generate(root / 'mp3', 32000, 8, audio_codec='mp3', channels=1, container='mpegts')
     generate(root / 'ac3', 48000, 8, audio_codec='ac3', channels=6, container='mpegts')
     generate(root / 'eac3', 48000, 8, audio_codec='eac3', channels=6)
@@ -374,6 +375,10 @@ with tempfile.TemporaryDirectory(prefix='uxair-fmp4-') as folder:
     hdr = ranked('not-requested-hdr.m3u8', 'hvc1.2.4.L150.B0,mp4a.40.2', '3840x2160', video_range='PQ')
     master('phase46-avc', av1, hdr, av1.replace('not-requested', 'also-not-requested'),
            ranked('not-requested-audio.m3u8', avc + ',mp4a.40.99', '1920x1080'), h264)
+    # A plausible declaration must not override the actual SPS. This first
+    # variant is AVC, but its height exceeds this Direct Video path's limit.
+    master('actual-avc-format-fallback', av1,
+           ranked('tall-avc/media.m3u8', avc + ',mp4a.40.2', '1920x1080'), h264)
     master('phase46-uhd', av1,
            ranked('uhd/media.m3u8', 'hvc1.1.6.L150.B0,mp4a.40.2', '3840x2160', peak=4000000))
     master('phase46-quality', av1, h264,

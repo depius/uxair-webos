@@ -299,7 +299,7 @@ void DirectBufferstream::download(DirectCommand play) {
                     log_segment(media, result, size_t(segment - playlist.segments.begin()));
                 if (result != DirectError::None) {
                     if (!prepared &&
-                        (result==DirectError::VideoCodec || result==DirectError::HevcProfile ||
+                        (result==DirectError::VideoCodec || result==DirectError::H264Format || result==DirectError::HevcProfile ||
                          result==DirectError::HevcGeometry || result==DirectError::HevcFrameRate ||
                          result==DirectError::HevcHdr || result==DirectError::AudioCodec) &&
                         retry_variant(result,media.video_codec_name)) break;
