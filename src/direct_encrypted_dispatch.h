@@ -216,6 +216,21 @@ static int uxair_encrypted_http(void *opaque, const unsigned char *data, size_t 
         if (chunk > n) chunk = n;
         http_request_add_data(request, (const char *)data, (int)chunk);
         if (http_request_has_error(request)) {
+            const char *shape=uxair_reverse_prefix_shape(data,chunk,crypto->http_bytes);
+            const char *parse_error=http_request_get_error_name(request);
+            if (crypto->reverse && !crypto->reverse_ack_ms && !crypto->http_bytes &&
+                chunk==n && n==163 && parse_error && !strcmp(parse_error,"HPE_INVALID_CONSTANT") &&
+                !strcmp(shape,"unclassified") && crypto->reverse_extra_acks<4) {
+                ++crypto->reverse_extra_acks;
+                fprintf(stderr,"[reverse-idle] action=discard-opaque-record bytes=%zu budget=%u prefix=%02x%02x%02x%02x\n",
+                        n,(unsigned)crypto->reverse_extra_acks,(unsigned)data[0],(unsigned)data[1],
+                        (unsigned)data[2],(unsigned)data[3]);
+                http_request_destroy(crypto->request);
+                crypto->request=NULL;
+                crypto->http_bytes=0;
+                crypto->http_deadline_ms=0;
+                return 0;
+            }
             if(crypto->reverse)
                 fprintf(stderr,"[reverse-diagnostic] record-bytes=%zu chunk=%zu outstanding=%d shape=%s\n",
                         n,chunk,crypto->reverse_ack_ms!=0,uxair_reverse_prefix_shape(data,chunk,crypto->http_bytes));
@@ -278,7 +293,8 @@ static int uxair_encrypted_http(void *opaque, const unsigned char *data, size_t 
             else ++stats->reverse_failures;
             fprintf(stderr,"[reverse-channel] conn=%u upgrade_status=%d sent=%d\n",conn->wire_id,status,!result);
         }
-        if (first || crypto->sent <= 8 || admission)
+        if (first || crypto->sent <= 8 || admission ||
+            uxair_control_path(http_request_get_url(request),"/rate"))
             fprintf(stderr, "[video-control] conn=%u method=%s path=%s authenticated=1 first=%d route=%s status=%d sent=%d\n",
                     conn->wire_id, uxair_wire_method(http_request_get_method(request)),
                     uxair_wire_path(http_request_get_url(request)), first, route, status, !result);

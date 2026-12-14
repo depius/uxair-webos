@@ -492,6 +492,9 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
         if(target.compare(0,12,"/rate?value=")!=0||!number(target.substr(12),rate)||(rate!=0&&rate!=1))return reply;
         command.kind=rate==0?DirectCommandKind::Pause:DirectCommandKind::Resume;
         command.origin=DirectOrigin::SenderRate;
+        fprintf(stderr,"[direct-rate] generation=%llu requested=%d state=%s reverse-attached=%d ready=%d\n",
+                (unsigned long long)generation_,int(rate),direct_state_name(snapshot_.state),
+                int(encrypted_reverse_!=0),int(snapshot_.ready_to_play));
     } else if(method=="POST"&&uxair_control_path(target.c_str(),"/scrub")) {
         if(command.encrypted&&!body.empty()) {
             plist_t root=uxair_control_plist(body.data(),body.size());
@@ -520,6 +523,8 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
             reply.type="text/x-apple-plist+xml";
             const bool live=live_media(snapshot_.state);
             const bool ready=live && (native?(running||snapshot_.state==DirectState::Paused):snapshot_.ready_to_play);
+            const bool paused_buffer_ready=command.encrypted && !native && ready &&
+                snapshot_.state==DirectState::Paused && snapshot_.loaded_end>snapshot_.position;
             const auto range=[&](const char* name,double start,double end) {
                 out<<"<key>"<<name<<"</key><array>";
                 if (end>start) out<<"<dict><key>start</key><real>"<<start<<"</real><key>duration</key><real>"
@@ -531,7 +536,7 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
                <<"</real><key>readyToPlay</key><"<<(ready?"true":"false")
                <<"/><key>playbackBufferEmpty</key><"<<((live&&(!ready||snapshot_.state==DirectState::Buffering))?"true":"false")
                <<"/><key>playbackBufferFull</key><false/><key>playbackLikelyToKeepUp</key><"
-               <<(running&&(native||snapshot_.loaded_end>snapshot_.position)?"true":"false")<<"/>";
+               <<((paused_buffer_ready || (running&&(native||snapshot_.loaded_end>snapshot_.position)))?"true":"false")<<"/>";
             range("loadedTimeRanges",snapshot_.loaded_start,ready?snapshot_.loaded_end:0);
             range("seekableTimeRanges",0,live&&(command.encrypted?snapshot_.seekable:snapshot_.duration>0)?snapshot_.duration:0);
             out<<"</dict></plist>";
