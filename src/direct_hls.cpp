@@ -641,7 +641,8 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
     std::map<std::string,bool> audio_groups;
     struct ExternalAudio { std::string uri; bool preferred=false; };
     std::map<std::string,ExternalAudio> external_groups;
-    const bool split_probe=direct_mlhls_uri(base);
+    const bool https_split=starts(base,"https://");
+    const bool split_probe=direct_mlhls_uri(base)||https_split;
     std::string variant_audio;
     VariantCapability capability;
     int64_t duration = 0;
@@ -839,10 +840,21 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
                 if(group==audio_groups.end()||!group->second) {
                     external_audio=true;
                     const auto external=external_groups.find(variant.audio);
-                    if(split_probe && !strcmp(variant.capability.codec,"h264") &&
-                       external!=external_groups.end() && !external->second.uri.empty()) {
+                    const bool avc=!strcmp(variant.capability.codec,"h264");
+                    const bool hevc_hd=https_split &&
+                        !strcmp(variant.capability.codec,"hevc") &&
+                        variant.capability.width>0 &&
+                        variant.capability.height>0 &&
+                        variant.capability.width<=1920 &&
+                        variant.capability.height<=1080;
+                    if(split_probe && (avc||hevc_hd) &&
+                       external!=external_groups.end() &&
+                       !external->second.uri.empty() &&
+                       (!https_split ||
+                        (starts(variant.url,"https://") &&
+                         starts(external->second.uri,"https://")))) {
                         playlist.separate_audio[variant.url]=external->second.uri;
-                        fprintf(stderr,"[direct-hls] stage=split-probe ordinal=%u codec=h264 mode=video-only\n",variant.index);
+                        fprintf(stderr,"[direct-hls] stage=split-probe ordinal=%u codec=%s mode=split\n",variant.index,variant.capability.codec);
                     } else reason="separate-audio";
                 }
             }
