@@ -337,11 +337,42 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
                 reply.status=409;reply.reason="fcup-request-conflict";plist_free(root);return reply;
             }
             char *data=nullptr;uint64_t len=0;if(data_node&&plist_get_node_type(data_node)==PLIST_DATA)plist_get_data_val(data_node,&data,&len);
-            if(status==200&&data&&len<=262144&&len>=7&&std::string(data,7)=="#EXTM3U"&&
-               !memchr(data,0,size_t(len)))pending_data_.assign(data,size_t(len));
-            pending_done_=true;free(data);event_cv_.notify_all();reply.status=status==200&&!pending_data_.empty()?200:422;
-            fprintf(stderr,"[fcup] response id=%llu http=%llu bytes=%llu result=%d\n",
-                    (unsigned long long)id,(unsigned long long)status,(unsigned long long)len,reply.status);
+            const bool integer_status =
+                status_node &&
+                plist_get_node_type(status_node)==PLIST_UINT;
+
+            const bool implicit_status =
+                command.encrypted &&
+                (!status_node || (integer_status && status==0));
+
+            const bool status_ok =
+                (integer_status && status==200) ||
+                implicit_status;
+
+            const bool manifest_ok =
+                data && len>=8 && len<=262144 &&
+                !memcmp(data,"#EXTM3U",7) &&
+                (data[7]=='\n' ||
+                 (len>=9 && data[7]=='\r' && data[8]=='\n')) &&
+                !memchr(data,0,size_t(len));
+
+            if(status_ok && manifest_ok)
+                pending_data_.assign(data,size_t(len));
+
+            pending_done_=true;
+            free(data);
+            event_cv_.notify_all();
+
+            reply.status=pending_data_.empty()?422:200;
+
+            fprintf(stderr,
+                "[fcup] response id=%llu http=%llu bytes=%llu "
+                "status-type=%s implicit=%d manifest=%d result=%d\n",
+                (unsigned long long)id,
+                (unsigned long long)status,
+                (unsigned long long)len,
+                !status_node?"absent":integer_status?"integer":"other",
+                int(implicit_status),int(manifest_ok),reply.status);
             plist_free(root);return reply;
         }
         if(command.encrypted && body.size()>16384){reply.status=413;plist_free(root);return reply;}
