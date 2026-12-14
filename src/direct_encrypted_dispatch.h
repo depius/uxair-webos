@@ -216,6 +216,9 @@ static int uxair_encrypted_http(void *opaque, const unsigned char *data, size_t 
         if (chunk > n) chunk = n;
         http_request_add_data(request, (const char *)data, (int)chunk);
         if (http_request_has_error(request)) {
+            if(crypto->reverse)
+                fprintf(stderr,"[reverse-diagnostic] record-bytes=%zu chunk=%zu outstanding=%d shape=%s\n",
+                        n,chunk,crypto->reverse_ack_ms!=0,uxair_reverse_prefix_shape(data,chunk,crypto->http_bytes));
             if (!crypto->reverse)
                 fprintf(stderr,
                     "[fcup-http] parser=%s bytes=%zu chunk=%zu limit=%zu\n",

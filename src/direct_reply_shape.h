@@ -15,5 +15,12 @@ static inline const char *uxair_reverse_prefix_shape(const unsigned char *p, siz
         const size_t k = strlen(methods[i]);
         if (n >= k && !memcmp(p, methods[i], k)) return "request-method-prefix";
     }
+    if(n>=8 && !memcmp(p,"bplist00",8)) return "binary-plist-prefix";
+    if(n>=5 && !memcmp(p,"<?xml",5)) return "xml-prefix";
+    if(n>=4 && !memcmp(p,"PING",4)) return "ping-prefix";
+    if(n>=4 && !memcmp(p,"PONG",4)) return "pong-prefix";
+    if(n && p[0]==0) return "leading-zero";
+    if(n && p[0]=='\n') return "leading-lf";
+    if(n && (p[0]<32 || p[0]>=127)) return "nonprintable-prefix";
     return n < 5 ? "short-unclassified" : "unclassified";
 }

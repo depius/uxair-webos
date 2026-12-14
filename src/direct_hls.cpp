@@ -848,12 +848,13 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
 
 DirectError direct_demux_segment(const std::string& data,const std::string& init,const std::atomic<bool>& cancelled,
                                AudioDecoder& aac,HlsAudioDecoder& audio,int width,int height,
-                               bool mute,bool drain,bool continuing_init,DirectDemuxedSegment& segment) {
+                               bool mute,bool drain,bool continuing_init,DirectDemuxedSegment& segment,bool audio_only) {
     segment = DirectDemuxedSegment();
     const TimestampWarnings warnings(segment.ffmpeg_timestamp_warnings);
     if (cancelled) return DirectError::FetchCancelled;
     if (data.size() > max_segment_bytes) return DirectError::StreamLimit;
     const bool mp4=!init.empty();
+    if(audio_only && (mp4 || mute)) return DirectError::SeparateAudio;
     Mp4Times clocks;
     if (mp4) {
         segment.container="fmp4";
@@ -993,6 +994,8 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
         const AVStream& stream = *demux.format->streams[packet.stream_index];
         const bool video = stream.codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
         const bool is_audio = stream.codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+        if(audio_only && (video || (is_audio && stream.codecpar->codec_id!=AV_CODEC_ID_AAC)))
+            return DirectError::AudioCodec;
         if (!video && !is_audio) { av_packet_unref(&packet); continue; }
         if (video) {
             segment.video_codec = stream.codecpar->codec_id;
@@ -1005,7 +1008,7 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
             if(audio_index>=0 && packet.stream_index!=audio_index) return DirectError::MultipleTracks;
             audio_index=packet.stream_index;
         }
-        if (mp4 && (av_packet_get_side_data(&packet,AV_PKT_DATA_ENCRYPTION_INFO,nullptr)||
+        if ((mp4 || audio_only) && (av_packet_get_side_data(&packet,AV_PKT_DATA_ENCRYPTION_INFO,nullptr)||
                     av_packet_get_side_data(&packet,AV_PKT_DATA_ENCRYPTION_INIT_INFO,nullptr))) return DirectError::EncryptedMedia;
         const bool new_config=mp4 && av_packet_get_side_data(&packet,AV_PKT_DATA_NEW_EXTRADATA,nullptr);
         const bool oversized=packet.size<=0||size_t(packet.size)>max_packet_bytes;
@@ -1276,6 +1279,17 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
     }
     if (cancelled) return DirectError::FetchCancelled;
     if (result != AVERROR_EOF) return DirectError::DemuxRead;
+    if(audio_only) {
+        if(segment.audio_fallback || audio_index<0 || !segment.audio_packets || segment.packets.empty()) {
+            fprintf(stderr,"[split-audio] stage=decode-error reason=%s packets=%u\n",
+                    segment.audio_fallback?segment.audio_fallback:"no-audio-pcm",segment.audio_packets);
+            return DirectError::AudioCodec;
+        }
+        segment.audio_frames=segment.audio_packets;
+        std::stable_sort(segment.packets.begin(),segment.packets.end(),[](const DirectAccessUnit& a,const DirectAccessUnit& b){return a.dts_ns<b.dts_ns;});
+        if(segment.packets.back().dts_ns-segment.packets.front().dts_ns>13*second) return DirectError::StreamLimit;
+        return DirectError::None;
+    }
     if (mp4 && video_index<0) return DirectError::Mp4Track;
     if (video_times && video_sample!=video_times->size()) return timestamp_error(true,"fmp4-sample-count");
     if (video_index < 0) return DirectError::MissingH264;
