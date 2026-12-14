@@ -627,7 +627,10 @@ bool direct_mp4_init_is_av1(const std::string& init) {
 
 DirectError direct_parse_playlist(const std::string& text, const std::string& base, DirectPlaylist& playlist) {
     playlist = DirectPlaylist();
-    if (text.size() > 256 * 1024) return DirectError::StreamLimit;
+    if (text.size() > 256 * 1024) {
+        fprintf(stderr,"[hls-limit] reason=manifest-bytes actual=%zu max=262144\n",text.size());
+        return DirectError::StreamLimit;
+    }
     if (text.find('\0') != std::string::npos || text.find("{$") != std::string::npos) return DirectError::PlaylistSyntax;
     std::istringstream lines(text);
     std::string line;
@@ -652,7 +655,24 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
     while (std::getline(lines, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
-        if (line.size() > 8192) return DirectError::StreamLimit;
+        // SESSION-DATA is descriptive master-playlist metadata. Do not
+        // interpret its VALUE or fetch its URI. The total manifest cap stays.
+        if (starts(line,"#EXT-X-SESSION-DATA:") && !waiting_variant &&
+            !duration && !end && !init && !period && !next_range.length &&
+            playlist.segments.empty()) {
+            if (line.size() > 8192)
+                fprintf(stderr,"[hls-metadata] tag=SESSION-DATA bytes=%zu action=ignored\n",line.size());
+            continue;
+        }
+        if (line.size() > 8192) {
+            const auto tag=line[0]=='#'?line.substr(0,line.find(':')):std::string();
+            const bool safe_tag=!tag.empty() && tag.size()<=48 &&
+                tag.find_first_not_of("#-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==std::string::npos;
+            playlist.diagnostic_tag=safe_tag?tag:"line-limit";
+            fprintf(stderr,"[hls-limit] reason=line-bytes tag=%s actual=%zu max=8192\n",
+                    playlist.diagnostic_tag.c_str(),line.size());
+            return DirectError::StreamLimit;
+        }
         if (line[0] != '#') {
             if (end || (master && !waiting_variant) || (!master && duration == 0)) return DirectError::PlaylistSyntax;
             const bool condensed=!yt_base.empty() && !master && starts(line,yt_prefix.c_str());
@@ -673,8 +693,12 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
                 candidates.push_back({url,variant_audio,capability,variants});
                 waiting_variant = false;
             } else {
-                if (playlist.segments.size() >= 4096 || playlist.duration_ns > 24 * 60 * 60 * second - duration)
+                if (playlist.segments.size() >= 4096 || playlist.duration_ns > 24 * 60 * 60 * second - duration) {
+                    playlist.diagnostic_tag="segment-limit";
+                    fprintf(stderr,"[hls-limit] reason=segment-count-or-duration segments=%zu duration-ms=%lld\n",
+                            playlist.segments.size(),(long long)(playlist.duration_ns/1000000));
                     return DirectError::StreamLimit;
+                }
                 if (period&&!init) return DirectError::PlaylistDiscontinuity;
                 if (!resolve_range(next_range,url,playlist.segments)) return DirectError::PlaylistByteRange;
                 DirectSegment segment;
@@ -707,7 +731,11 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
             fprintf(stderr,"[yt-condensed] stage=header params=%zu prefix-bytes=%zu\n",yt_params.size(),yt_prefix.size());
         } else if (starts(line, "#EXT-X-STREAM-INF:")) {
             if (end || duration || waiting_variant || init || period || next_range.length || !playlist.segments.empty()) return DirectError::PlaylistSyntax;
-            if (++variants > 32) return DirectError::StreamLimit;
+            if (++variants > 32) {
+                playlist.diagnostic_tag="#EXT-X-STREAM-INF";
+                fprintf(stderr,"[hls-limit] reason=variant-count actual=%u max=32\n",variants);
+                return DirectError::StreamLimit;
+            }
             master = waiting_variant = true;
             capability=b7_variant_capability(line);
             unsupported_video |= capability.rejection &&
@@ -746,7 +774,10 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
                 return map.url==other.url&&map.range==other.range;
             });
             if (prior==playlist.maps.end()) {
-                if (playlist.maps.size()>=64) return DirectError::StreamLimit;
+                if (playlist.maps.size()>=64) {
+                    fprintf(stderr,"[hls-limit] reason=map-count actual=%zu max=64\n",playlist.maps.size()+1);
+                    return DirectError::StreamLimit;
+                }
                 playlist.maps.push_back(std::move(map));init=unsigned(playlist.maps.size());
             } else init=unsigned(prior-playlist.maps.begin()+1);
         } else if (starts(line,"#EXT-X-BYTERANGE:")) {
@@ -760,7 +791,11 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
             double parsed = 0;
             if (master || end || duration || !decimal(line.substr(8, line.find(',') - 8), parsed) || parsed < 0.01)
                 return DirectError::PlaylistSyntax;
-            if (parsed > 12) return DirectError::StreamLimit;
+            if (parsed > 12) {
+                playlist.diagnostic_tag="#EXTINF";
+                fprintf(stderr,"[hls-limit] reason=segment-duration actual=%.3f max=12\n",parsed);
+                return DirectError::StreamLimit;
+            }
             duration = int64_t(std::llround(parsed * second));
         } else if (line == "#EXT-X-ENDLIST") {
             if (master || duration || end) return DirectError::PlaylistSyntax;
