@@ -63,7 +63,15 @@ def main():
         shutil.copy2(ROOT / 'build/libuxair-video-control.so', stage / 'lib/libuxair-video-control.so')
         go_root = pathlib.Path(subprocess.check_output(['go', 'env', 'GOROOT'], text=True).strip())
         for name in ('LICENSE', 'PATENTS'):
-            shutil.copy2(go_root / name, stage / 'licenses' / f'Go-{name}.txt')
+            candidates = [
+                go_root / name,
+                go_root.parent / name,
+            ]
+            source = next((p for p in candidates if p.is_file()), None)
+            if source is None:
+                raise FileNotFoundError(f'Go {name} not found: {candidates}')
+            print(f'Go license: {source}')
+            shutil.copy2(source, stage / 'licenses' / f'Go-{name}.txt')
         with tarfile.open(ROOT / '.cache/video-control/upstream-video-control-source.tar') as archive:
             for notice in ('LICENSE', 'COPYING.GPL', 'THIRD_PARTY_NOTICES.md', 'SOURCE.md'):
                 with archive.extractfile('third_party/airplay-control/' + notice) as src:
