@@ -960,8 +960,25 @@ DirectSnapshot DirectBufferstream::tick(int64_t now) {
                     (unsigned long long)status_.generation,(unsigned long long)decoder_generation_);
         }
     }
-    if (!opened_ && !more_available) status_.stage = download_stage_.load();
-    if (!opened_ && more_available) {
+    // take_next() has already moved the first job into current_ and
+    // notified the producer. Keep the existing single pending slot and
+    // wait for its next complete segment before opening this PCM decoder.
+    // At EOF (e.g. a seek into the final segment) one job is sufficient.
+    // The existing startup timeout and download-error path remain active.
+    const bool cinebeam_prefetch = !opened_ && more_available && current_ &&
+        play_.encrypted && play_.uri.compare(0,8,"https://")==0 &&
+        current_->audio_enabled && current_->segment.hevc &&
+        !strcmp(current_->segment.container,"fmp4") &&
+        current_->segment.width>0 && current_->segment.width<=1920 &&
+        current_->segment.height>0 && current_->segment.height<=1080;
+    const bool prefetch_wait = cinebeam_prefetch &&
+        segments_prepared_.load()<2 && !finished_.load();
+    if (!opened_ && (!more_available || prefetch_wait)) status_.stage = download_stage_.load();
+    if (!opened_ && more_available && !prefetch_wait) {
+        if (cinebeam_prefetch)
+            fprintf(stderr,"[cinebeam-prefetch] stage=start generation=%llu decoder=%llu prepared=%u eof=%d\n",
+                    (unsigned long long)play_.generation,(unsigned long long)decoder_generation_,
+                    segments_prepared_.load(),int(finished_.load()));
         status_.stage = DirectStage::BufferstreamLoad;
         status_.width = current_->segment.width;
         status_.height = current_->segment.height;
