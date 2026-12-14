@@ -13,7 +13,7 @@
 #include <thread>
 #include <deque>
 #include <vector>
-#include <condition_variable>
+#include <pthread.h>
 #ifdef UXAIR_DIRECT_BUILD
 #include "direct_starfish_error.h"
 #include <cstring>
@@ -51,7 +51,8 @@ struct Media::Impl {
 
     std::thread audio_worker;
     std::mutex audio_mutex;
-    std::condition_variable audio_cv;
+    pthread_cond_t audio_cv = PTHREAD_COND_INITIALIZER;
+    ~Impl() { pthread_cond_destroy(&audio_cv); }
     std::deque<std::vector<uint8_t>> audio_queue;
     size_t queued_bytes=0;
 
@@ -68,9 +69,15 @@ struct Media::Impl {
                 {
                     std::unique_lock<std::mutex> lock(audio_mutex);
 
-                    audio_cv.wait(lock,[this]() {
-                        return worker_stop || !audio_queue.empty();
-                    });
+                    while (!worker_stop && audio_queue.empty()) {
+                        int rc = pthread_cond_wait(
+                            &audio_cv,
+                            audio_mutex.native_handle());
+                        if (rc != 0) {
+                            worker_stop = true;
+                            break;
+                        }
+                    }
 
                     if(worker_stop) break;
 
@@ -112,7 +119,7 @@ struct Media::Impl {
         audio_queue.emplace_back(ptr,ptr+size);
         queued_bytes+=size;
 
-        audio_cv.notify_one();
+        pthread_cond_signal(&audio_cv);
     }
 
     void stop_worker() {
@@ -123,7 +130,7 @@ struct Media::Impl {
             queued_bytes=0;
         }
 
-        audio_cv.notify_all();
+        pthread_cond_broadcast(&audio_cv);
 
         if(audio_worker.joinable())
             audio_worker.join();
