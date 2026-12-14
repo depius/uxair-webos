@@ -7,6 +7,62 @@ UxAir is a native AirPlay mirroring receiver for compatible rooted LG webOS TVs,
 
 UxAir is officially released and has been tested on an LG OLED B7 (2017) running webOS 3.9. Support for newer webOS versions is available as a public Beta.
 
+<!-- cinebeam-direct-preview -->
+## CineBeam Edition 1.4 — Direct Video preview
+
+An experimental compatibility fork by [@shehatesdenis](https://github.com/shehatesdenis), based on the ongoing Direct Video work in [upstream UxAir](https://github.com/depius/uxair-webos). This is **not** an official UxAir release or a replacement for the stable 1.3.0 branch. Rooted webOS is required.
+
+| Tested on LG CineBeam HF65LSR (Starfish / ARMv7, Rockhopper 4.1.0-2012) | Result |
+| --- | --- |
+| AirPlay music / artwork | Working in manual testing |
+| H.264 mirroring, 30 and 60 FPS profiles | Working; audio/video synchronization confirmed manually |
+| Clear HLS Direct Video, YouTube | H.264 1920×1080 at 25 FPS, separate AAC audio |
+| Clear HLS Direct Video, Kinopoisk | HEVC Main 8-bit 1920×1080 at 25 FPS, separate AAC audio |
+| Direct Video pause, seek and exact resume | Manual tests passed; six recorded resumes, 0–37.72 ms callback deviation |
+| Other models, NDL, HDR, protected media | Not validated / not supported by this preview |
+
+Direct Video transfers media playback to the receiver instead of mirroring the screen. The sender selects the actual stream; results above apply only to the tested clear streams, not to all content or apps. Frame-rate metadata and decoder callbacks are not a measurement of physically displayed FPS.
+
+### Install the preview
+
+Get the experimental **Starfish development IPK** and `SHA256SUMS` from [fork releases](https://github.com/shehatesdenis/uxair-webos/releases), when available. Verify its checksum before installation. It uses the separate ID `com.github.depius.uxair.dev`, so the stable receiver can remain installed with its own settings and pairing identity. Stop the other receiver before testing to avoid competing discovery and playback sessions. Back up private state; do not uninstall or modify system partitions.
+
+```sh
+shasum -a 256 -c SHA256SUMS
+ares-install -d YOUR_TV UxAir-1.4.0-CineBeam-Direct-Preview.ipk
+ares-launch -d YOUR_TV com.github.depius.uxair.dev
+```
+
+On Linux, `sha256sum -c SHA256SUMS` is equivalent. Download all files listed in the manifest, including the source archive and build-commit file. Select the receiver from the app's AirPlay menu for Direct Video; use Screen Mirroring for mirroring.
+
+### Build from source
+
+See [DEVELOPMENT.md](docs/DEVELOPMENT.md) for SDK and dependency prerequisites. The preview has been built on macOS ARM64. The development switch is required to include Direct Video.
+
+```sh
+git clone --branch cinebeam-exact-resume https://github.com/shehatesdenis/uxair-webos.git
+cd uxair-webos
+tools/build.sh --media=starfish --development
+python3 tools/validate-ipk.py --development
+python3 tools/source-package.py --direct
+```
+
+Expected package: `dist/com.github.depius.uxair.dev_1.4.0_arm-webos3-4.ipk`.
+
+### Changes and limitations
+
+- Starfish C++11 ABI compatibility for this firmware; PulseAudio for standalone music and bounded independent PCM output for 60 FPS mirroring.
+- Authenticated sender-owned HLS manifest requests, split H.264/HEVC video and AAC audio, MPEG-TS / packed AAC / aligned fragmented MP4; existing encryption rejection remains in place.
+- Bounded segment retries, HEVC prefetch, decoder restart and exact positioning using `ptsToDecode` plus PCM trimming. The experimental exact path can be disabled at launch with `UXAIR_CINEBEAM_EXACT_RESUME=0`; it has a segment-start fallback on target timeout.
+- No general AirPlay 2 certification, FairPlay/DRM playback, or progressive MP4 support is claimed. Use only a trusted local network. See [the hardware test and review notes](docs/CINEBEAM_DIRECT_VIDEO.md) before deployment.
+- Full CI, other firmware/ABI compatibility, reverse-event semantics, sender ownership, decoder resource cleanup and long-running stability still need review.
+
+Original UxAir, UxPlay and webOS port credits and GPL-3.0-or-later notices are retained. The stable release instructions below are **upstream documentation**, not claims about this preview.
+
+---
+
+## Original upstream documentation (production receiver)
+
 ## Downloads and compatibility
 
 | TV software | Choose this package | Support |

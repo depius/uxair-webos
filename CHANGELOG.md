@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.0 CineBeam preview 1 (experimental, 2026-12-14)
+
+- Adapted Starfish C++ ABI and standalone/60 FPS mirroring PCM output for LG CineBeam HF65LSR.
+- Extended authenticated clear HLS playback to split H.264/HEVC video and AAC audio, including packed AAC and aligned fMP4.
+- Added bounded FCUP manifest handling, condensed HLS URL expansion, segment timeout retries and two-segment HEVC prefetch.
+- Added decoder restart on resume with experimental exact `ptsToDecode` positioning and PCM trimming; six hardware resume callbacks were within 37.72 ms of the request.
+- Preserved development app ID and existing DRM rejection. Not production-ready: review ownership, ABI scope, reverse events, resource lifetime and full CI. See [CineBeam engineering notes](docs/CINEBEAM_DIRECT_VIDEO.md).
+
 All notable changes to this project are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
