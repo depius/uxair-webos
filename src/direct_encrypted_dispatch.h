@@ -215,9 +215,15 @@ static int uxair_encrypted_http(void *opaque, const unsigned char *data, size_t 
         size_t chunk = limit - crypto->http_bytes;
         if (chunk > n) chunk = n;
         http_request_add_data(request, (const char *)data, (int)chunk);
-        if (http_request_has_error(request))
+        if (http_request_has_error(request)) {
+            if (!crypto->reverse)
+                fprintf(stderr,
+                    "[fcup-http] parser=%s bytes=%zu chunk=%zu limit=%zu\n",
+                    http_request_get_error_name(request),
+                    crypto->http_bytes,chunk,limit);
             return crypto->reverse ? uxair_reverse_ack_rejected(conn,uxair_reply_rejection(request),
                     uxair_reverse_prefix_shape(data,chunk,crypto->http_bytes)) : -4;
+        }
         if (!http_request_is_complete(request)) {
             crypto->http_bytes += chunk;
             if (crypto->http_bytes < limit) return 0;

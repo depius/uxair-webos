@@ -120,7 +120,11 @@ on_headers_complete(llhttp_t *parser)
         return request->reply_rejection ? -1 : 1;
     }
     if (parser->flags & (F_CHUNKED | F_TRANSFER_ENCODING) ||
-        parser->content_length > (fp2 ? 120U : 16384U) ||
+        parser->content_length > (fp2 ? 120U :
+            request->encrypted && request->url &&
+            parser->method == HTTP_POST &&
+            !strcmp(request->url, "/action")
+                ? 524288U : 16384U) ||
         (request->encrypted && (strcmp(request->protocol, "HTTP") ||
             llhttp_get_http_major(parser) != 1 || llhttp_get_http_minor(parser) != 1 ||
             parser->method == HTTP_CONNECT || !request->url || request->url[0] != '/'))) return -1;
