@@ -359,7 +359,17 @@ void DirectBufferstream::download(DirectCommand play) {
                         fprintf(stderr,"[split-fmp4] stage=audio-init bytes=%zu range=%d\n",split_audio_init.size(),int(map.range.length!=0));
                     }
                     download_stage_=DirectStage::SegmentFetch;
-                    const auto audio_response=network_.fetch(a.url,8*1024*1024,false,a.range,"split-audio-segment");
+                    auto audio_response=network_.fetch(a.url,8*1024*1024,false,a.range,"split-audio-segment");
+                    // A completed HTTP response is not a completed transfer.
+                    // Retry a transient timeout once, never use partial data.
+                    if(split_mp4 && !cancelled_ && !audio_response.cancelled &&
+                       audio_response.status==504 && !audio_response.limit_exceeded &&
+                       !audio_response.range_rejected &&
+                       (audio_response.http_status==0 || audio_response.http_status==200 ||
+                        audio_response.http_status==206)) {
+                        fprintf(stderr,"[split-fmp4] stage=audio-fetch-retry index=%zu reason=timeout attempt=2\n",index);
+                        audio_response=network_.fetch(a.url,8*1024*1024,false,a.range,"split-audio-segment");
+                    }
                     if(cancelled_) return;
                     if(audio_response.status!=200) {
                         download_http_=audio_response.http_status;
@@ -696,7 +706,12 @@ void DirectBufferstream::feed_packets(int64_t now) {
     // More scheduling headroom for the CineBeam's split-HLS PCM path.
     // 550 ms of stereo S16LE/44.1 kHz is 97020 bytes, below the
     // requested Starfish audio source buffer of 131072 bytes.
-    const bool cinebeam_hls = play_.encrypted && direct_mlhls_uri(play_.uri) && audio_enabled_;
+    const bool cinebeam_hls = play_.encrypted && audio_enabled_ &&
+            (direct_mlhls_uri(play_.uri) ||
+             (play_.uri.compare(0,8,"https://")==0 &&
+              !strcmp(status_.codec,"hevc") && !strcmp(status_.container,"fmp4") &&
+              status_.width>0 && status_.width<=1920 &&
+              status_.height>0 && status_.height<=1080));
     const int64_t lead = cinebeam_hls ? 550000000LL : feed_lead;
     const int64_t limit = preroll ? std::min(preroll_duration, now - preroll_at_ + lead) :
         clock_ns_ + (paused_ || buffering_ ? 0 : now - clock_at_) + lead;
@@ -794,7 +809,12 @@ bool DirectBufferstream::control(const DirectCommand& command, int64_t now) {
         // Do not call Play on the old, paused decoder before releasing it.
         if (command.kind == DirectCommandKind::Resume && paused_ && opened_ &&
             presented_ && !eos_ && status_.state != DirectState::Error &&
-            play_.encrypted && direct_mlhls_uri(play_.uri) && audio_enabled_) {
+            play_.encrypted && audio_enabled_ &&
+            (direct_mlhls_uri(play_.uri) ||
+             (play_.uri.compare(0,8,"https://")==0 &&
+              !strcmp(status_.codec,"hevc") && !strcmp(status_.container,"fmp4") &&
+              status_.width>0 && status_.width<=1920 &&
+              status_.height>0 && status_.height<=1080))) {
             const double target = seek_due_ ? seek_position_ : double(position_ns_ + clock_ns_) / second;
             fprintf(stderr,"[cinebeam-resume] stage=decoder-restart generation=%llu decoder=%llu target=%.3f lead-ms=550\n",
                     (unsigned long long)play_.generation,(unsigned long long)decoder_generation_,target);
