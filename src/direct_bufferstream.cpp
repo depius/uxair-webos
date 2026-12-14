@@ -99,7 +99,12 @@ bool DirectBufferstream::open(const DirectCommand& play, int64_t now, DirectSess
     if (!network_.begin(!play.encrypted)) return fail(DirectError::RelayStart);
     network_.set_request_origin(play.uri,play.generation);
     session_ = session;
-    if (session && !play.encrypted && fcup_enabled()) {
+    if (session && play.encrypted && direct_mlhls_uri(play.uri)) {
+        const auto generation=play.generation;
+        network_.sender_manifest = [session,generation](const std::string& url) {
+            return direct_mlhls_uri(url)?session->sender_manifest(url,generation):std::string();
+        };
+    } else if (session && !play.encrypted && fcup_enabled()) {
         network_.sender_manifest = [session](const std::string& url) { return session->sender_manifest(url); };
     }
     if (play.generation != play_.generation || play.origin != DirectOrigin::SenderSeek)

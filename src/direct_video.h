@@ -65,6 +65,7 @@ struct DirectReply {
     bool queued=false;
 };
 bool direct_uri_valid(const std::string& uri);
+bool direct_mlhls_uri(const std::string& uri);
 bool direct_public_ipv4(uint32_t host_order);
 std::string direct_load_payload(const std::string& uri,const std::string& app,bool internal=false,DirectLoadContract contract=DirectLoadContract::ArgsHls);
 class DirectSession {
@@ -72,7 +73,7 @@ class DirectSession {
     struct ReverseEvent { std::string body; uint64_t generation; };
     std::condition_variable event_cv_;std::deque<ReverseEvent> events_;
     int64_t last_request_ms_=0;
-    unsigned request_id_=0,pending_id_=0;std::string pending_url_,pending_data_;bool pending_done_=false;
+    unsigned request_id_=0,pending_id_=0;std::string pending_url_,pending_data_;bool pending_done_=false;uint64_t pending_generation_=0;
     void reverse_loop();void close_reverse();
     std::mutex mutex_;std::deque<DirectCommand> commands_;DirectSnapshot snapshot_;std::string owner_,controller_,media_uuid_;
     uintptr_t encrypted_reverse_=0, play_connection_=0;
@@ -100,7 +101,7 @@ public:
     void cancel_fetch();
     bool check_timeout(int64_t now_ms);
     void connection_lost(uintptr_t token,bool reverse_failure=false);
-    std::string sender_manifest(const std::string& uri);
+    std::string sender_manifest(const std::string& uri, uint64_t generation=0);
     DirectReply request(const std::string& owner,const std::string& method,const std::string& target,
                         const std::string& type,const std::string& body,bool busy=false,
                         const std::string& controller={},uintptr_t token=0,unsigned connection=0);
