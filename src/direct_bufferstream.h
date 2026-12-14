@@ -79,6 +79,8 @@ private:
     std::atomic<unsigned> segments_prepared_{0}, video_demuxed_{0}, audio_demuxed_{0};
     int64_t opened_at_ = 0, preroll_at_ = 0, clock_at_ = 0, clock_ns_ = 0, position_ns_ = 0;
     int64_t opened_interval_start_ns_ = 0, opened_interval_end_ns_ = 0;
+    int64_t exact_target_ns_=0;
+    bool exact_fallback_=false;
     int64_t seek_due_ = 0, seek_deadline_ = 0;
     double seek_position_ = 0;
     int64_t last_feed_at_ = 0, running_since_ = 0, eos_at_ = 0, next_progress_ns_ = 0;

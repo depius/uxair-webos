@@ -123,6 +123,7 @@ bool DirectBufferstream::open(const DirectCommand& play, int64_t now, DirectSess
     }
     if (play.generation != play_.generation || play.origin != DirectOrigin::SenderSeek)
         replacement_reported_ = false;
+    if (play.generation!=play_.generation) exact_fallback_=false;
     play_ = play;
     ++decoder_generation_;
     paused_ = play.start_paused;
@@ -720,7 +721,10 @@ void DirectBufferstream::feed_packets(int64_t now) {
               status_.width>0 && status_.width<=1920 &&
               status_.height>0 && status_.height<=1080));
     const int64_t lead = cinebeam_hls ? 550000000LL : feed_lead;
-    const int64_t limit = preroll ? std::min(preroll_duration, now - preroll_at_ + lead) :
+    // Feed the reference pictures as well as the pictures at the target.
+    // The target is a native presentation gate, not a synthetic position.
+    const int64_t extra = preroll ? exact_target_ns_ : 0;
+    const int64_t limit = preroll ? extra + std::min(preroll_duration, now - preroll_at_ + lead) :
         clock_ns_ + (paused_ || buffering_ ? 0 : now - clock_at_) + lead;
     const auto& packets = current_->segment.packets;
     std::array<bool, 2> retry{};
@@ -730,12 +734,27 @@ void DirectBufferstream::feed_packets(int64_t now) {
         unsigned next = tracks_.size();
         for (unsigned kind = 0; kind < tracks_.size(); ++kind) {
             auto& track = tracks_[kind];
-            while (track.index < packets.size() && packets[track.index].video != (kind == Video))
-                ++track.index;
+            while (track.index < packets.size()) {
+                const auto& item=packets[track.index];
+                if (item.video != (kind == Video)) { ++track.index; continue; }
+                if (kind==Audio && exact_target_ns_>0) {
+                    const auto p=item.pts_ns-current_->decoder_origin_ns;
+                    // PCM is S16LE stereo, 44100 frames/s. Skip only samples
+                    // preceding the target, never a compressed video packet.
+                    if (p<exact_target_ns_ &&
+                        (exact_target_ns_-p)*44100 >= int64_t(item.data.size()/4)*second) {
+                        ++track.index; continue;
+                    }
+                }
+                break;
+            }
             if (retry[kind] || track.index == packets.size()) continue;
             const auto& packet = packets[track.index];
             if (packet.dts_ns - current_->decoder_origin_ns > limit) continue;
-            if (preroll && (track.accepted >= preroll_packets[kind] || packet.data.size() > preroll_bytes - preroll_bytes_))
+            const auto packet_cap=preroll_packets[kind]+unsigned(extra*60/second);
+            const auto byte_cap=preroll_bytes+(extra?8*1024*1024:0);
+            if (preroll && (track.accepted >= packet_cap || preroll_bytes_>=byte_cap ||
+                            packet.data.size() > byte_cap - preroll_bytes_))
                 continue;
             if (preroll && kind == Video && !track.attempts) { next = kind; break; }
             if (next == tracks_.size() || packets[tracks_[next].index].dts_ns > packet.dts_ns) next = kind;
@@ -743,10 +762,18 @@ void DirectBufferstream::feed_packets(int64_t now) {
         if (next == tracks_.size()) break;
         auto& track = tracks_[next];
         const auto& packet = packets[track.index];
-        const auto pts = packet.pts_ns - current_->decoder_origin_ns;
-        const auto dts = packet.dts_ns - current_->decoder_origin_ns;
+        auto pts = packet.pts_ns - current_->decoder_origin_ns;
+        auto dts = packet.dts_ns - current_->decoder_origin_ns;
+        size_t trim=0;
+        if (!packet.video && exact_target_ns_>pts && exact_target_ns_>0) {
+            const auto frames=( (exact_target_ns_-pts)*44100 + second-1 )/second;
+            trim=size_t(frames)*4;
+            if (trim>=packet.data.size()) { ++track.index; continue; }
+            const auto delta=frames*second/44100;
+            pts+=delta; dts+=delta;
+        }
         status_.stage = preroll ? DirectStage::Preroll : DirectStage::PacketFeed;
-        const auto result = media_.feed(packet.data.data(), packet.data.size(), pts, packet.video);
+        const auto result = media_.feed(packet.data.data()+trim, packet.data.size()-trim, pts, packet.video);
         ++track.attempts;
         if (result == FeedResult::Retry) ++track.retries;
         if (result == FeedResult::Error) ++track.rejected;
@@ -776,7 +803,8 @@ void DirectBufferstream::feed_packets(int64_t now) {
         track.max_pts = std::max(track.max_pts, pts);
         track.bytes += packet.data.size();
         if (preroll) preroll_bytes_ += packet.data.size();
-        track.buffered_until = std::max(track.buffered_until, std::max(pts, dts) + packet.duration_ns);
+        track.buffered_until = std::max(track.buffered_until, std::max(pts, dts) +
+            std::max<int64_t>(0,packet.duration_ns-int64_t(trim/4)*second/44100));
         track.last_pts = pts;
         track.last_dts = dts;
         track.last_accepted = last_feed_at_ = now;
@@ -868,7 +896,7 @@ void DirectBufferstream::update_snapshot(int64_t now) {
     status_.relay_failures = network_.failures;
     status_.duration = double(duration_ns_.load()) / second;
     if(status_.backend_loaded)
-        status_.position=std::min(status_.duration,double(position_ns_+clock_ns_)/second);
+        status_.position=std::min(status_.duration,double(position_ns_+(presented_?clock_ns_:exact_target_ns_))/second);
     else {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto target=seek_due_?seek_position_:initial_seek_set_?initial_seek_position_:
@@ -950,6 +978,7 @@ DirectSnapshot DirectBufferstream::tick(int64_t now) {
 #endif
             ++decoder_generation_;
             opened_=presented_=buffering_=eos_=false;
+            exact_target_ns_=0;
             tracks_={};
             preroll_bytes_=0;
             reported_frames_=1;
@@ -983,6 +1012,29 @@ DirectSnapshot DirectBufferstream::tick(int64_t now) {
         status_.width = current_->segment.width;
         status_.height = current_->segment.height;
         position_ns_ = current_->position_ns;
+        exact_target_ns_=0;
+        // Only authenticated, unpaused seek/restart on the tested PCM paths.
+        const char* exact_env=std::getenv("UXAIR_CINEBEAM_EXACT_RESUME");
+        if (!exact_fallback_ && (!exact_env || strcmp(exact_env,"0")) && play_.encrypted &&
+            play_.origin==DirectOrigin::SenderSeek && play_.position_seconds &&
+            !paused_ && current_->audio_enabled &&
+            (direct_mlhls_uri(play_.uri) ||
+             (play_.uri.compare(0,8,"https://")==0 && current_->segment.hevc &&
+              !strcmp(current_->segment.container,"fmp4") &&
+              current_->segment.width<=1920 && current_->segment.height<=1080))) {
+            const int64_t requested=int64_t(play_.position*second);
+            const int64_t offset=requested-position_ns_;
+            if (offset>0 && offset<=8*second && requested<current_->interval_end_ns &&
+                current_->segment.starts_with_idr)
+                exact_target_ns_=offset;
+        }
+#ifdef UXAIR_DIRECT_BUILD
+        media_.direct_decode_target(exact_target_ns_);
+#endif
+        if (exact_target_ns_)
+            fprintf(stderr,"[cinebeam-exact] stage=load base-ns=%lld target-ns=%lld offset-ns=%lld\n",
+                    (long long)position_ns_,(long long)(position_ns_+exact_target_ns_),
+                    (long long)exact_target_ns_);
         opened_interval_start_ns_ = current_->interval_start_ns;
         opened_interval_end_ns_ = current_->interval_end_ns;
 #ifdef UXAIR_DIRECT_BUILD
@@ -1033,7 +1085,19 @@ DirectSnapshot DirectBufferstream::tick(int64_t now) {
     if (opened_ && more_available && !current_->decoder_boundary && (!paused_ || !presented_)) feed_packets(now);
     if (status_.state == DirectState::Error) { update_snapshot(now); return status_; }
 
-    if (opened_ && media_.ready && media_.playing && !presented_ && media_.frames && feeds_ready()) {
+    bool exact_ready=true;
+#ifdef UXAIR_DIRECT_BUILD
+    if (exact_target_ns_ && !presented_) {
+        const auto actual=media_.direct_frame_pts();
+        exact_ready=actual>=exact_target_ns_ && actual<=exact_target_ns_+second;
+        if (exact_ready && media_.ready && media_.playing && media_.frames && feeds_ready()) {
+            clock_ns_=actual;
+            fprintf(stderr,"[cinebeam-exact] stage=target-observed requested-ns=%lld observed-ns=%lld delta-ns=%lld\n",
+                    (long long)exact_target_ns_,(long long)actual,(long long)(actual-exact_target_ns_));
+        }
+    }
+#endif
+    if (opened_ && media_.ready && media_.playing && !presented_ && media_.frames && feeds_ready() && exact_ready) {
         presented_ = true;
         start_running(now);
         if (paused_) backend_pause(true,pause_origin_);
@@ -1048,6 +1112,16 @@ DirectSnapshot DirectBufferstream::tick(int64_t now) {
     }
     startup_paused_ = paused_ && opened_ && !presented_ && media_.ready && feeds_ready();
     if (!presented_ && !startup_paused_ && now - opened_at_ > startup_timeout) {
+        if (exact_target_ns_ && !exact_fallback_) {
+            // Fail back once to the proven segment-boundary restart for
+            // this session if the legacy firmware does not honor the gate.
+            exact_fallback_=true;
+            const double target=play_.position;
+            fprintf(stderr,"[cinebeam-exact] stage=fallback reason=target-timeout target=%.3f\n",target);
+            seek(target,now);
+            update_snapshot(now);
+            return status_;
+        }
         const auto reason = startup_error();
         if (reason == DirectError::InitialFeedTimeout) status_.stage = DirectStage::Preroll;
         else if (reason == DirectError::LoadTimeout) status_.stage = DirectStage::AwaitLoad;
@@ -1129,6 +1203,7 @@ bool DirectBufferstream::close(bool preserve_fcup) {
     media_.close();
     opened_ = presented_ = paused_ = buffering_ = eos_ = false;
     startup_paused_ = false;
+    exact_target_ns_=0;
     tracks_ = {};
     preroll_bytes_ = 0;
     pause_origin_ = DirectOrigin::None;

@@ -238,9 +238,10 @@ void Media::event(int type, int64_t value, const char *message, void *user) {
         m->last_frame_event_ns=monotonic_ns();
 #ifdef UXAIR_DIRECT_BUILD
         if (m->direct_load_shape_) {
+            m->direct_frame_pts_ns_=value;
             if (m->frames.fetch_add(1)==0)
-                fprintf(stderr, "[direct-player] stage=first-decoder-frame owner=callback ready=%d playing=%d\n",
-                        int(m->ready.load()), int(m->playing.load()));
+                fprintf(stderr, "[direct-player] stage=first-decoder-frame owner=callback ready=%d playing=%d pts-ns=%lld\n",
+                        int(m->ready.load()), int(m->playing.load()), (long long)value);
             return;
         }
 #endif
@@ -380,7 +381,14 @@ bool Media::open(const char *app_id, int width, int height, bool audio, int rate
     }
     fprintf(stderr,"[media-init] ACB media ID end ms=%.2f\n",(monotonic_ns()-phase)/1e6);
     const std::string payload=starfish_load_payload(app_id,codec==MirrorCodec::ExperimentalHevc?"H265":"H264",
-        width,height,audio && !impl_->separate_audio,rate,video_source_buffer_bytes,frame_rate,audio_only);
+        width,height,audio && !impl_->separate_audio,rate,video_source_buffer_bytes,frame_rate,audio_only
+#ifdef UXAIR_DIRECT_BUILD
+        ,direct_load_shape_?direct_decode_target_ns_:0
+#endif
+        );
+#ifdef UXAIR_DIRECT_BUILD
+    direct_frame_pts_ns_=-1;
+#endif
     fprintf(stderr,"[media-identity] acb-app-id=%s starfish-app-id=%s source=shared-runtime-id\n",app_id,app_id);
 #ifdef UXAIR_DIRECT_BUILD
     if (direct_load_shape_) {
