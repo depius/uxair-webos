@@ -674,8 +674,13 @@ void DirectBufferstream::progress_log(const char* stage, const char* reason, int
 void DirectBufferstream::feed_packets(int64_t now) {
     const bool preroll = !presented_;
     if (preroll && now < preroll_at_) return;
-    const int64_t limit = preroll ? std::min(preroll_duration, now - preroll_at_ + feed_lead) :
-        clock_ns_ + (paused_ || buffering_ ? 0 : now - clock_at_) + feed_lead;
+    // More scheduling headroom for the CineBeam's split-HLS PCM path.
+    // 550 ms of stereo S16LE/44.1 kHz is 97020 bytes, below the
+    // requested Starfish audio source buffer of 131072 bytes.
+    const bool cinebeam_hls = play_.encrypted && direct_mlhls_uri(play_.uri) && audio_enabled_;
+    const int64_t lead = cinebeam_hls ? 550000000LL : feed_lead;
+    const int64_t limit = preroll ? std::min(preroll_duration, now - preroll_at_ + lead) :
+        clock_ns_ + (paused_ || buffering_ ? 0 : now - clock_at_) + lead;
     const auto& packets = current_->segment.packets;
     std::array<bool, 2> retry{};
     for (unsigned count = 0; count < 24; ++count) {
@@ -764,6 +769,20 @@ void DirectBufferstream::set_paused(bool pause, DirectOrigin origin, int64_t now
 bool DirectBufferstream::control(const DirectCommand& command, int64_t now) {
     if (command.generation && command.generation!=play_.generation) return false;
     if (command.kind == DirectCommandKind::Pause || command.kind == DirectCommandKind::Resume) {
+        // On this firmware, the native Pause/Play cycle can leave PCM
+        // output distorted even while Feed continues to accept packets.
+        // Reuse the same-generation seek path, including the FCUP cache.
+        // Do not call Play on the old, paused decoder before releasing it.
+        if (command.kind == DirectCommandKind::Resume && paused_ && opened_ &&
+            presented_ && !eos_ && status_.state != DirectState::Error &&
+            play_.encrypted && direct_mlhls_uri(play_.uri) && audio_enabled_) {
+            const double target = seek_due_ ? seek_position_ : double(position_ns_ + clock_ns_) / second;
+            fprintf(stderr,"[cinebeam-resume] stage=decoder-restart generation=%llu decoder=%llu target=%.3f lead-ms=550\n",
+                    (unsigned long long)play_.generation,(unsigned long long)decoder_generation_,target);
+            paused_ = false;  // seek() copies this into start_paused.
+            pause_origin_ = DirectOrigin::None;
+            return seek(target, now);
+        }
         set_paused(command.kind == DirectCommandKind::Pause, command.origin, now);
         return true;
     }
