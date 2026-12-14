@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <map>
 #include "direct_video.h"
 #include "hls_relay.h"
 
@@ -21,6 +22,8 @@ struct DirectInitSegment { std::string url; HlsRange range; };
 
 struct DirectPlaylist {
     std::vector<std::string> variants;
+    // DEV FCUP probe: video URI -> selected external audio playlist URI.
+    std::map<std::string,std::string> separate_audio;
     std::string diagnostic_tag;
     std::vector<DirectSegment> segments;
     std::vector<DirectInitSegment> maps;

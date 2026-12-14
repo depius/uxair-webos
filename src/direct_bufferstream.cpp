@@ -138,6 +138,7 @@ bool DirectBufferstream::open(const DirectCommand& play, int64_t now, DirectSess
 void DirectBufferstream::download(DirectCommand play) {
     try {
         std::vector<std::string> variants, attempted_media;
+        std::map<std::string,std::string> split_audio;
         DirectError last_variant_error=DirectError::PlaylistVariant;
         for (size_t attempt=0; !attempt || attempt<variants.size(); ++attempt) {
             DirectPlaylist playlist;
@@ -188,10 +189,38 @@ void DirectBufferstream::download(DirectCommand play) {
                     break;
                 }
                 if (level == 1 || attempt) { download_error_ = DirectError::PlaylistNested; return; }
+                split_audio=std::move(playlist.separate_audio);
                 variants=std::move(playlist.variants);
                 play.uri=variants.front();
             }
             if(try_alternate) continue;
+            const auto external=split_audio.find(play.uri);
+            const bool split=external!=split_audio.end();
+            if(split) {
+                const auto audio_manifest=network_.fetch(external->second,256*1024,true,{},"split-audio");
+                if(cancelled_) return;
+                if(audio_manifest.status!=200) {
+                    download_error_=fetch_error(audio_manifest);
+                    fprintf(stderr,"[split-audio] stage=manifest-fetch status=%d\n",audio_manifest.status);
+                    return;
+                }
+                DirectPlaylist audio_playlist;
+                const auto audio_result=direct_parse_playlist(audio_manifest.data,audio_manifest.url,audio_playlist);
+                fprintf(stderr,"[split-audio] stage=playlist-parse reason=%s segments=%zu maps=%zu duration-ms=%lld first-ms=%lld\n",
+                        direct_error_name(audio_result),audio_playlist.segments.size(),audio_playlist.maps.size(),
+                        (long long)(audio_playlist.duration_ns/1000000),
+                        (long long)(audio_playlist.segments.empty()?0:audio_playlist.segments.front().duration_ns/1000000));
+                fprintf(stderr,"[split-video] segments=%zu maps=%zu duration-ms=%lld first-ms=%lld\n",
+                        playlist.segments.size(),playlist.maps.size(),(long long)(playlist.duration_ns/1000000),
+                        (long long)(playlist.segments.empty()?0:playlist.segments.front().duration_ns/1000000));
+                // No key fetching or encrypted-media fallback. Abort on any
+                // invalid, encrypted or nested external audio playlist.
+                if(audio_result!=DirectError::None || !audio_playlist.variants.empty() || audio_playlist.segments.empty()) {
+                    download_error_=audio_result==DirectError::None?DirectError::SeparateAudio:audio_result;
+                    return;
+                }
+                fprintf(stderr,"[split-audio] stage=probe-complete mode=video-only\n");
+            }
             fprintf(stderr,"[direct-session] stage=playlist-ready generation=%llu segments=%zu\n",
                     (unsigned long long)play.generation,playlist.segments.size());
             double requested=play.position_seconds?play.position*second:play.position*playlist.duration_ns;
@@ -207,7 +236,7 @@ void DirectBufferstream::download(DirectCommand play) {
             --segment;
             AudioDecoder aac;
             HlsAudioDecoder audio;
-            bool mute=false;
+            bool mute=split; // DEV probe: audio playlist validated, PCM not yet merged.
             int64_t origin = 0, previous_dts = 0, previous_pts = 0, previous_audio_pts = 0;
             int64_t previous_decode_end = 0, previous_mp4_end = 0, previous_mp4_offset = 0;
             DirectAccessUnit previous_video;

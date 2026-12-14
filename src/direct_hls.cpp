@@ -612,6 +612,9 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
     struct Variant { std::string url, audio; VariantCapability capability; unsigned index; };
     std::vector<Variant> candidates;
     std::map<std::string,bool> audio_groups;
+    struct ExternalAudio { std::string uri; bool preferred=false; };
+    std::map<std::string,ExternalAudio> external_groups;
+    const bool split_probe=direct_mlhls_uri(base);
     std::string variant_audio;
     VariantCapability capability;
     int64_t duration = 0;
@@ -657,7 +660,18 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
             if (attribute(line,"TYPE")=="AUDIO") {
                 const auto group=attribute(line,"GROUP-ID");
                 if (group.empty()||group.size()>128||audio_groups.size()>=64) return DirectError::PlaylistSyntax;
-                audio_groups[group] |= attribute(line,"URI").empty();
+                const auto raw=attribute(line,"URI");
+                audio_groups[group] |= raw.empty();
+                if(split_probe && !raw.empty()) {
+                    const auto resolved=HlsRelay::resolve(base,raw);
+                    if(!resolved.empty()) {
+                        const bool preferred=attribute(line,"DEFAULT")=="YES";
+                        auto& choice=external_groups[group];
+                        if(choice.uri.empty() || (preferred && !choice.preferred)) {
+                            choice.uri=resolved;choice.preferred=preferred;
+                        }
+                    }
+                }
             }
         } else if (starts(line,"#EXT-X-MAP:")) {
             if (master||end) return DirectError::PlaylistSyntax;
@@ -730,7 +744,12 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
                 const auto group=audio_groups.find(variant.audio);
                 if(group==audio_groups.end()||!group->second) {
                     external_audio=true;
-                    reason="separate-audio";
+                    const auto external=external_groups.find(variant.audio);
+                    if(split_probe && !strcmp(variant.capability.codec,"h264") &&
+                       external!=external_groups.end() && !external->second.uri.empty()) {
+                        playlist.separate_audio[variant.url]=external->second.uri;
+                        fprintf(stderr,"[direct-hls] stage=split-probe ordinal=%u codec=h264 mode=video-only\n",variant.index);
+                    } else reason="separate-audio";
                 }
             }
             if(reason) fprintf(stderr,"[direct-hls] stage=variant-declaration ordinal=%u codec=%s result=%s\n",
@@ -759,6 +778,7 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
             }
         }
         if(!playlist.variants.empty()) return DirectError::None;
+        if(split_probe && external_audio) return DirectError::SeparateAudio;
         if(unsupported_video) return DirectError::VideoCodec;
         return external_audio?DirectError::SeparateAudio:DirectError::PlaylistVariant;
     }
