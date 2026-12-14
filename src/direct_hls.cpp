@@ -75,6 +75,30 @@ std::string attribute(const std::string& line, const char* key) {
     return {};
 }
 
+// YouTube's condensed URLs encode a sequence of path parameter values.
+static std::string expand_yt_segment(const std::string& base,
+                                     const std::string& prefix,
+                                     const std::vector<std::string>& params,
+                                     const std::string& line) {
+    if (base.compare(0,8,"https://") != 0 || !direct_uri_valid(base) ||
+        base.find('?') != std::string::npos || params.empty() ||
+        prefix.empty() || !starts(line,prefix.c_str())) return {};
+    std::string url=base;
+    if(url.back()!='/') url+='/';
+    size_t pos=prefix.size();
+    for(size_t i=0;i<params.size();++i) {
+        const auto end=i+1==params.size()?line.size():line.find('/',pos);
+        if(end==std::string::npos || end<=pos || params[i].empty()) return {};
+        const auto value=line.substr(pos,end-pos);
+        if(value=="." || value==".." || value.find_first_of("\\#")!=std::string::npos) return {};
+        url+=params[i]+"/"+value;
+        if(i+1<params.size()) url+='/';
+        pos=end+1;
+        if(url.size()>4096) return {};
+    }
+    return direct_uri_valid(url)?url:std::string();
+}
+
 struct VariantCapability {
     double peak=0, average=0, fps=0;
     int width=0, height=0;
@@ -622,13 +646,28 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
     bool unsupported_video = false;
     unsigned init=0, period=0;
     HlsRange next_range;
+    std::string yt_base, yt_prefix;
+    std::vector<std::string> yt_params;
+    unsigned yt_expanded=0;
     while (std::getline(lines, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
         if (line.size() > 8192) return DirectError::StreamLimit;
         if (line[0] != '#') {
             if (end || (master && !waiting_variant) || (!master && duration == 0)) return DirectError::PlaylistSyntax;
-            const auto url = HlsRelay::resolve(base, line);
+            const bool condensed=!yt_base.empty() && !master && starts(line,yt_prefix.c_str());
+            const auto url=condensed?expand_yt_segment(yt_base,yt_prefix,yt_params,line):HlsRelay::resolve(base,line);
+            if(condensed) {
+                if(url.empty()) {
+                    fprintf(stderr,"[yt-condensed] stage=expand result=invalid\n");
+                    return DirectError::PlaylistSyntax;
+                }
+                ++yt_expanded;
+            }
+            if(!master && direct_mlhls_uri(url)) {
+                fprintf(stderr,"[yt-condensed] stage=segment-uri result=virtual-unresolved tag=%d\n",int(!yt_base.empty()));
+                return DirectError::PlaylistSyntax;
+            }
             if (url.empty()) return DirectError::PlaylistSyntax;
             if (master) {
                 candidates.push_back({url,variant_audio,capability,variants});
@@ -646,6 +685,26 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
                 playlist.duration_ns += duration;
                 duration = 0;
             }
+        } else if (starts(line,"#YT-EXT-CONDENSED-URL:") || starts(line,"#YT-EXT-CONDENSED-URI:")) {
+            if(!direct_mlhls_uri(base) || master || end || duration || !playlist.segments.empty() || !yt_base.empty())
+                return DirectError::PlaylistSyntax;
+            yt_base=attribute(line,"BASE-URI");
+            yt_prefix=attribute(line,"PREFIX");
+            const auto raw=attribute(line,"PARAMS");
+            if(yt_base.compare(0,8,"https://")!=0 || !direct_uri_valid(yt_base) || yt_base.find('?')!=std::string::npos ||
+               yt_prefix.empty() || yt_prefix.size()>64 || yt_prefix.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/")!=std::string::npos ||
+               raw.empty() || raw.size()>1024) return DirectError::PlaylistSyntax;
+            for(size_t pos=0;;) {
+                const auto comma=raw.find(',',pos);
+                const auto param=raw.substr(pos,comma-pos);
+                if(param.empty() || param.size()>64 || yt_params.size()>=32 ||
+                   param.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::string::npos)
+                    return DirectError::PlaylistSyntax;
+                yt_params.push_back(param);
+                if(comma==std::string::npos) break;
+                pos=comma+1;
+            }
+            fprintf(stderr,"[yt-condensed] stage=header params=%zu prefix-bytes=%zu\n",yt_params.size(),yt_prefix.size());
         } else if (starts(line, "#EXT-X-STREAM-INF:")) {
             if (end || duration || waiting_variant || init || period || next_range.length || !playlist.segments.empty()) return DirectError::PlaylistSyntax;
             if (++variants > 32) return DirectError::StreamLimit;
@@ -782,6 +841,7 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
         if(unsupported_video) return DirectError::VideoCodec;
         return external_audio?DirectError::SeparateAudio:DirectError::PlaylistVariant;
     }
+    if(yt_expanded) fprintf(stderr,"[yt-condensed] stage=expanded segments=%u\n",yt_expanded);
     if (playlist.segments.empty()) return period?DirectError::PlaylistDiscontinuity:DirectError::PlaylistSyntax;
     return end ? DirectError::None : DirectError::PlaylistLive;
 }
