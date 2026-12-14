@@ -196,6 +196,21 @@ static int uxair_reverse_ack_rejected(const raop_conn_t *conn, const char *reaso
     return -4;
 }
 
+static bool uxair_cinebeam_event_record(const unsigned char *data, size_t n) {
+    return n==163 && !memcmp(data,"EVENT",5) &&
+        (data[5]=='/' || data[5]==' ');
+}
+
+static bool uxair_cinebeam_event_budget(uxair_crypto_t *crypto, uint64_t now) {
+    if (!crypto->reverse_event_window_ms || now-crypto->reverse_event_window_ms>=10000) {
+        crypto->reverse_event_window_ms=now;
+        crypto->reverse_event_records=0;
+    }
+    if (crypto->reverse_event_records>=4) return false;
+    ++crypto->reverse_event_records;
+    return true;
+}
+
 static int uxair_encrypted_http(void *opaque, const unsigned char *data, size_t n) {
     uxair_encrypted_dispatch_t *dispatch = opaque;
     raop_conn_t *conn = dispatch->conn;
@@ -218,13 +233,12 @@ static int uxair_encrypted_http(void *opaque, const unsigned char *data, size_t 
         if (http_request_has_error(request)) {
             const char *shape=uxair_reverse_prefix_shape(data,chunk,crypto->http_bytes);
             const char *parse_error=http_request_get_error_name(request);
-            if (crypto->reverse && !crypto->reverse_ack_ms && !crypto->http_bytes &&
-                chunk==n && n==163 && parse_error && !strcmp(parse_error,"HPE_INVALID_CONSTANT") &&
-                !strcmp(shape,"unclassified") && crypto->reverse_extra_acks<4) {
-                ++crypto->reverse_extra_acks;
-                fprintf(stderr,"[reverse-idle] action=discard-opaque-record bytes=%zu budget=%u prefix=%02x%02x%02x%02x\n",
-                        n,(unsigned)crypto->reverse_extra_acks,(unsigned)data[0],(unsigned)data[1],
-                        (unsigned)data[2],(unsigned)data[3]);
+            if (crypto->reverse && !crypto->http_bytes && chunk==n &&
+                uxair_cinebeam_event_record(data,n) && parse_error &&
+                !strcmp(parse_error,"HPE_INVALID_CONSTANT") && !strcmp(shape,"unclassified") &&
+                uxair_cinebeam_event_budget(crypto,uxair_crypto_now_ms())) {
+                fprintf(stderr,"[reverse-event] action=ignore-advisory bytes=%zu outstanding=%d budget=%u\n",
+                        n,crypto->reverse_ack_ms!=0,crypto->reverse_event_records);
                 http_request_destroy(crypto->request);
                 crypto->request=NULL;
                 crypto->http_bytes=0;

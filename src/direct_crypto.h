@@ -22,6 +22,8 @@ typedef struct {
     uint64_t deadline_ms, record_deadline_ms, http_deadline_ms, reverse_ack_ms;
     uint64_t reverse_generation;
     unsigned reverse_sequence, reverse_extra_acks;
+    uint64_t reverse_event_window_ms;
+    unsigned reverse_event_records;
 } uxair_crypto_t;
 
 int uxair_crypto_begin(uxair_crypto_t *state);

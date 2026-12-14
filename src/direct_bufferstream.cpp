@@ -324,7 +324,14 @@ void DirectBufferstream::download(DirectCommand play) {
                     width=height=audio_rate=audio_channels=0;
                 }
                 download_stage_ = DirectStage::SegmentFetch;
-                const auto response = network_.fetch(segment->url, 8 * 1024 * 1024,false,segment->range);
+                auto response = network_.fetch(segment->url, 8 * 1024 * 1024,false,segment->range);
+                if(split_mp4 && !cancelled_ && !response.cancelled &&
+                   response.status==504 && !response.limit_exceeded && !response.range_rejected &&
+                   (response.http_status==0 || response.http_status==200 || response.http_status==206)) {
+                    fprintf(stderr,"[split-fmp4] stage=video-fetch-retry index=%zu reason=timeout attempt=2\n",
+                            size_t(segment-playlist.segments.begin()));
+                    response=network_.fetch(segment->url,8*1024*1024,false,segment->range);
+                }
                 if (cancelled_) return;
                 download_http_=response.http_status;
                 if (response.status != 200) {
