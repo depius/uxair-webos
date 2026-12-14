@@ -731,9 +731,9 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
             fprintf(stderr,"[yt-condensed] stage=header params=%zu prefix-bytes=%zu\n",yt_params.size(),yt_prefix.size());
         } else if (starts(line, "#EXT-X-STREAM-INF:")) {
             if (end || duration || waiting_variant || init || period || next_range.length || !playlist.segments.empty()) return DirectError::PlaylistSyntax;
-            if (++variants > 32) {
+            if (++variants > 256) {
                 playlist.diagnostic_tag="#EXT-X-STREAM-INF";
-                fprintf(stderr,"[hls-limit] reason=variant-count actual=%u max=32\n",variants);
+                fprintf(stderr,"[hls-limit] reason=variant-count actual=%u max=256\n",variants);
                 return DirectError::StreamLimit;
             }
             master = waiting_variant = true;
