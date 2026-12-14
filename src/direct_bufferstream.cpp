@@ -211,6 +211,7 @@ void DirectBufferstream::download(DirectCommand play) {
             const auto external=split_audio.find(play.uri);
             const bool split=external!=split_audio.end();
             DirectPlaylist audio_playlist;
+            bool split_mp4=false;
             if(split) {
                 const auto audio_manifest=network_.fetch(external->second,256*1024,true,{},"split-audio");
                 if(cancelled_) return;
@@ -233,12 +234,16 @@ void DirectBufferstream::download(DirectCommand play) {
                     download_error_=audio_result==DirectError::None?DirectError::SeparateAudio:audio_result;
                     return;
                 }
-                bool aligned=audio_playlist.segments.size()==playlist.segments.size() &&
-                    audio_playlist.maps.empty() && playlist.maps.empty();
+                split_mp4=audio_playlist.maps.size()==1 && playlist.maps.size()==1;
+                const bool split_ts=audio_playlist.maps.empty() && playlist.maps.empty();
+                bool aligned=audio_playlist.segments.size()==playlist.segments.size() && (split_mp4||split_ts);
                 if(aligned) for(size_t i=0;i<playlist.segments.size();++i) {
                     const auto& v=playlist.segments[i]; const auto& a=audio_playlist.segments[i];
-                    if(v.period||a.period||v.init||a.init||v.range.length||a.range.length||
+                    if(v.period||a.period||
+                       (split_mp4?(v.init!=1||a.init!=1):(v.init||a.init||v.range.length||a.range.length))||
                        std::abs(v.start_ns-a.start_ns)>20000000 || std::abs(v.duration_ns-a.duration_ns)>20000000) {
+                        fprintf(stderr,"[split-fmp4] stage=alignment index=%zu v-init=%u a-init=%u v-period=%u a-period=%u delta-start-ns=%lld delta-duration-ns=%lld\n",
+                            i,v.init,a.init,v.period,a.period,(long long)(v.start_ns-a.start_ns),(long long)(v.duration_ns-a.duration_ns));
                         aligned=false;break;
                     }
                 }
@@ -246,7 +251,7 @@ void DirectBufferstream::download(DirectCommand play) {
                     fprintf(stderr,"[split-audio] stage=alignment reason=unsupported-layout\n");
                     download_error_=DirectError::SeparateAudio;return;
                 }
-                fprintf(stderr,"[split-audio] stage=probe-complete mode=paired-ts\n");
+                fprintf(stderr,"[split-audio] stage=probe-complete mode=%s\n",split_mp4?"paired-fmp4":"paired-ts");
             }
             fprintf(stderr,"[direct-session] stage=playlist-ready generation=%llu segments=%zu\n",
                     (unsigned long long)play.generation,playlist.segments.size());
@@ -272,7 +277,7 @@ void DirectBufferstream::download(DirectCommand play) {
             unsigned prepared = 0;
             int width = 0, height = 0, audio_rate = 0, audio_channels = 0, audio_codec=-1;
             unsigned loaded_map=0, loaded_period=0;
-            std::string init;
+            std::string init, split_audio_init;
             for (; segment != playlist.segments.end(); ++segment) {
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
@@ -340,6 +345,19 @@ void DirectBufferstream::download(DirectCommand play) {
                 if(split && !mute && result==DirectError::None) {
                     const size_t index=size_t(segment-playlist.segments.begin());
                     const auto& a=audio_playlist.segments[index];
+                    if(split_mp4 && split_audio_init.empty()) {
+                        download_stage_=DirectStage::InitSegment;
+                        const auto& map=audio_playlist.maps[a.init-1];
+                        auto audio_init_response=network_.fetch(map.url,1024*1024,false,map.range,"split-audio-init");
+                        if(cancelled_) return;
+                        download_http_=audio_init_response.http_status;
+                        if(audio_init_response.status!=200 || audio_init_response.data.empty()) {
+                            download_error_=audio_init_response.status!=200?fetch_error(audio_init_response):DirectError::PlaylistInitSegment;
+                            return;
+                        }
+                        split_audio_init.swap(audio_init_response.data);
+                        fprintf(stderr,"[split-fmp4] stage=audio-init bytes=%zu range=%d\n",split_audio_init.size(),int(map.range.length!=0));
+                    }
                     download_stage_=DirectStage::SegmentFetch;
                     const auto audio_response=network_.fetch(a.url,8*1024*1024,false,a.range,"split-audio-segment");
                     if(cancelled_) return;
@@ -352,8 +370,9 @@ void DirectBufferstream::download(DirectCommand play) {
                     int64_t anchor=job->segment.first_video_pts_ns;
                     for(const auto& packet:job->segment.packets)
                         if(packet.video) anchor=std::min(anchor,packet.pts_ns);
-                    const auto audio_result=direct_demux_segment(audio_response.data,{},cancelled_,
-                        aac,audio,0,0,false,drain,false,pcm,true,anchor);
+                    const bool audio_continuing=split_mp4 && index>0;
+                    const auto audio_result=direct_demux_segment(audio_response.data,split_audio_init,cancelled_,
+                        aac,audio,0,0,false,drain,audio_continuing,pcm,true,anchor);
                     if(cancelled_) return;
                     if(audio_result!=DirectError::None || pcm.packets.empty()) {
                         fprintf(stderr,"[split-audio] stage=segment-demux index=%zu reason=%s container=%s bytes=%zu codec=%s\n",
