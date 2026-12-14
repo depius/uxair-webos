@@ -337,7 +337,7 @@ void DirectBufferstream::download(DirectCommand play) {
                 auto result=direct_demux_segment(response.data,init,cancelled_,aac,audio,width,height,
                                                  mute||split,drain,continuing_init,job->segment);
                 if (cancelled_) return;
-                if(split && result==DirectError::None) {
+                if(split && !mute && result==DirectError::None) {
                     const size_t index=size_t(segment-playlist.segments.begin());
                     const auto& a=audio_playlist.segments[index];
                     download_stage_=DirectStage::SegmentFetch;
@@ -349,14 +349,25 @@ void DirectBufferstream::download(DirectCommand play) {
                     }
                     download_stage_=DirectStage::SegmentDemux;
                     DirectDemuxedSegment pcm;
+                    int64_t anchor=job->segment.first_video_pts_ns;
+                    for(const auto& packet:job->segment.packets)
+                        if(packet.video) anchor=std::min(anchor,packet.pts_ns);
                     const auto audio_result=direct_demux_segment(audio_response.data,{},cancelled_,
-                        aac,audio,0,0,false,drain,false,pcm,true);
+                        aac,audio,0,0,false,drain,false,pcm,true,anchor);
                     if(cancelled_) return;
                     if(audio_result!=DirectError::None || pcm.packets.empty()) {
                         fprintf(stderr,"[split-audio] stage=segment-demux index=%zu reason=%s container=%s bytes=%zu codec=%s\n",
                             index,direct_error_name(audio_result),pcm.container,audio_response.data.size(),pcm.audio_codec_name);
-                        download_error_=audio_result==DirectError::None?DirectError::AudioCodec:audio_result;return;
+                        // Only before the decoder starts, recover from unsupported
+                        // clear audio. Never ignore encryption or fetch errors.
+                        if(!prepared && (audio_result==DirectError::SegmentContainer || audio_result==DirectError::AudioCodec)) {
+                            mute=true;aac.reset();audio.reset();
+                            fprintf(stderr,"[split-audio] stage=fallback mode=video-only reason=%s\n",direct_error_name(audio_result));
+                        } else {
+                            download_error_=audio_result==DirectError::None?DirectError::AudioCodec:audio_result;return;
+                        }
                     }
+                    if(!mute) {
                     auto& v=job->segment;
                     const auto skew=pcm.packets.front().pts_ns-v.first_video_pts_ns;
                     const auto end_skew=pcm.packets.back().pts_ns+pcm.packets.back().duration_ns-v.video_decode_end_ns;
@@ -389,6 +400,7 @@ void DirectBufferstream::download(DirectCommand play) {
                     if(!v.audio_packets) {download_error_=DirectError::AudioTimestamp;return;}
                     std::stable_sort(v.packets.begin(),v.packets.end(),[](const DirectAccessUnit& a,const DirectAccessUnit& b){return a.dts_ns<b.dts_ns;});
                     if(prepared<3) fprintf(stderr,"[split-audio] stage=merged index=%zu packets=%u pcm-rate=44100\n",index,v.audio_packets);
+                    }
                 }
                 const auto& detected=job->segment;
                 const char* audio_failure=detected.audio_fallback;
@@ -402,7 +414,7 @@ void DirectBufferstream::download(DirectCommand play) {
                    (!strcmp(audio_failure,"unsupported-audio-codec")||!strcmp(audio_failure,"unsupported-audio-container")||
                     !strcmp(audio_failure,"invalid-audio-config")) && retry_variant(DirectError::AudioCodec,detected.audio_codec_name))
                     break;
-                if(split && result==DirectError::None && audio_failure) {
+                if(split && !mute && result==DirectError::None && audio_failure) {
                     download_error_=DirectError::AudioCodec;return;
                 }
                 if(result==DirectError::None && audio_failure && !mute && !ends_without_audio) {

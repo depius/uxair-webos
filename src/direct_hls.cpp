@@ -846,9 +846,117 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
     return end ? DirectError::None : DirectError::PlaylistLive;
 }
 
+// Packed Audio HLS (RFC 8216): ID3 PRIV transport timestamp + ADTS AAC.
+// This helper accepts clear AAC-LC only and never opens a URL or reads a key.
+static DirectError demux_packed_aac(const std::string& data,
+        const std::atomic<bool>& cancelled,AudioDecoder& aac,
+        int64_t video_anchor,DirectDemuxedSegment& out) {
+    const auto* p=reinterpret_cast<const uint8_t*>(data.data());
+    const size_t n=data.size();
+    size_t off=0;
+    bool stamped=false;
+    uint64_t ticks=0;
+    const auto syncsafe=[](const uint8_t* b,uint32_t& v) {
+        if((b[0]|b[1]|b[2]|b[3])&0x80) return false;
+        v=(uint32_t(b[0])<<21)|(uint32_t(b[1])<<14)|(uint32_t(b[2])<<7)|b[3];
+        return true;
+    };
+    while(n-off>=3 && !memcmp(p+off,"ID3",3)) {
+        if(cancelled) return DirectError::FetchCancelled;
+        if(n-off<10) return DirectError::SegmentContainer;
+        const auto* tag=p+off;
+        uint32_t size=0;
+        // Reject unsupported unsynchronization, extended headers and footers.
+        if((tag[3]!=3 && tag[3]!=4)||tag[5]||!syncsafe(tag+6,size)||
+           size>65536||size>n-off-10) return DirectError::SegmentContainer;
+        size_t pos=10, end=10+size;
+        while(end-pos>=10 && tag[pos]) {
+            const auto* frame=tag+pos;
+            uint32_t len=0;
+            if(tag[3]==4) { if(!syncsafe(frame+4,len)) return DirectError::SegmentContainer; }
+            else len=AV_RB32(frame+4);
+            if(len>end-pos-10) return DirectError::SegmentContainer;
+            if(!memcmp(frame,"PRIV",4) && !frame[8] && !frame[9]) {
+                static const char owner[]="com.apple.streaming.transportStreamTimestamp";
+                const auto* body=frame+10;
+                if(len==sizeof(owner)+8 && !memcmp(body,owner,sizeof(owner))) {
+                    const uint64_t value=AV_RB64(body+sizeof(owner));
+                    if(value>>33 || (stamped && ticks!=value)) return DirectError::AudioTimestamp;
+                    ticks=value;stamped=true;
+                }
+            }
+            pos+=10+len;
+        }
+        off+=10+size;
+    }
+    if(n-off<7 || p[off]!=0xff || (p[off+1]&0xf6)!=0xf0) {
+        const char* shape=n>=8&&!memcmp(p+4,"ftyp",4)?"iso-bmff":
+            n>=8&&!memcmp(p+4,"moof",4)?"fmp4":
+            n>=4&&!memcmp(p,"OggS",4)?"ogg":
+            n>=4&&!memcmp(p,"RIFF",4)?"riff":
+            n>=3&&!memcmp(p,"ID3",3)?"id3-non-adts":"unknown";
+        fprintf(stderr,"[packed-aac] stage=probe shape=%s bytes=%zu\n",shape,n);
+        return DirectError::SegmentContainer;
+    }
+    out.container="packed-aac";
+    out.audio_codec=AV_CODEC_ID_AAC;out.audio_codec_name="aac";
+    // Prefer the sender's 33-bit MPEG clock; unwrap near the video timeline.
+    // A raw ADTS segment has no timestamps. Its first sample is provisionally
+    // anchored to the corresponding video segment's first presentation time.
+    int64_t anchor=video_anchor;
+    if(stamped) {
+        constexpr int64_t wrap=INT64_C(1)<<33;
+        const int64_t near=av_rescale_q(video_anchor,AVRational{1,int(second)},AVRational{1,90000});
+        int64_t candidate=int64_t(ticks)+(near/wrap)*wrap;
+        if(candidate-near>wrap/2) candidate-=wrap;
+        if(near-candidate>wrap/2) candidate+=wrap;
+        anchor=av_rescale_q(candidate,AVRational{1,90000},AVRational{1,int(second)});
+    }
+    fprintf(stderr,"[packed-aac] stage=clock source=%s delta-ns=%lld\n",
+            stamped?"id3-priv":"video-segment-anchor",(long long)(anchor-video_anchor));
+    if(anchor< -second || anchor>2*24*60*60*second ||
+       std::abs(anchor-video_anchor)>500000000) return DirectError::AudioTimestamp;
+    int64_t samples=0;
+    while(off<n) {
+        if(cancelled) return DirectError::FetchCancelled;
+        if(n-off<7 || ++out.audio_input_packets>max_segment_packets) return DirectError::AudioCodec;
+        const auto* h=p+off;
+        const size_t len=((size_t(h[3])&3)<<11)|(size_t(h[4])<<3)|(h[5]>>5);
+        if(len<7 || len>n-off) return DirectError::AudioCodec;
+        AVPacket packet={};packet.data=const_cast<uint8_t*>(h);packet.size=int(len);
+        const auto cfg=adts_aac_lc(packet);
+        if(!cfg.sample_rate || (out.aac_sample_rate &&
+           (out.aac_sample_rate!=cfg.sample_rate || out.aac_channels!=cfg.channels)))
+            return DirectError::AudioCodec;
+        out.aac_sample_rate=cfg.sample_rate;out.aac_channels=cfg.channels;
+        DirectAccessUnit unit;
+        if(!aac.decode_adts(h,len,unit.data)) return DirectError::AudioCodec;
+        off+=len;++out.audio_decoded_packets;
+        if(unit.data.empty()) {
+            if(++out.aac_without_pcm>8) return DirectError::AudioCodec;
+            continue;
+        }
+        if(unit.data.size()%4 || unit.data.size()>max_segment_bytes-out.bytes)
+            return DirectError::StreamLimit;
+        const auto scale=[](int64_t count){return av_rescale_q(count,AVRational{1,44100},AVRational{1,int(second)});};
+        unit.pts_ns=unit.dts_ns=anchor+scale(samples);
+        const auto count=int64_t(unit.data.size()/4);
+        unit.duration_ns=scale(samples+count)-scale(samples);
+        samples+=count;
+        if(samples>13*44100 || unit.duration_ns<=0 || unit.duration_ns>second) return DirectError::StreamLimit;
+        if(!out.audio_packets++) out.first_pcm_bytes=unit.data.size();
+        out.bytes+=unit.data.size();out.packets.push_back(std::move(unit));
+    }
+    if(!out.audio_packets) return DirectError::AudioCodec;
+    out.audio_frames=out.audio_packets;
+    fprintf(stderr,"[packed-aac] stage=decoded rate=%d channels=%d frames=%u pcm-samples=%lld\n",
+            out.aac_sample_rate,out.aac_channels,out.audio_packets,(long long)samples);
+    return DirectError::None;
+}
+
 DirectError direct_demux_segment(const std::string& data,const std::string& init,const std::atomic<bool>& cancelled,
                                AudioDecoder& aac,HlsAudioDecoder& audio,int width,int height,
-                               bool mute,bool drain,bool continuing_init,DirectDemuxedSegment& segment,bool audio_only) {
+                               bool mute,bool drain,bool continuing_init,DirectDemuxedSegment& segment,bool audio_only,int64_t audio_anchor_ns) {
     segment = DirectDemuxedSegment();
     const TimestampWarnings warnings(segment.ffmpeg_timestamp_warnings);
     if (cancelled) return DirectError::FetchCancelled;
@@ -872,6 +980,7 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
         probe.buf_size = int(probe_size);
         const auto* input = av_probe_input_format3(&probe, 1, &segment.probe_score);
         if (!input || std::strcmp(input->name, "mpegts")) {
+            if(audio_only) return demux_packed_aac(data,cancelled,aac,audio_anchor_ns,segment);
             if (data.size() >= 8 && (!data.compare(4, 4, "styp") || !data.compare(4, 4, "moof") ||
                                    !data.compare(4, 4, "sidx"))) {
                 segment.container = "fmp4";
