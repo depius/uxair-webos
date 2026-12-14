@@ -411,6 +411,16 @@ const char *Receiver::direct_block_reason_locked(bool embedded_audio) const {
     // actively delivering RAOP and use only the admitted HLS audio timeline.
     if(embedded_audio && has_audio && !audio_using_screen && !last_audio_arrival.load()) return nullptr;
     if(has_audio)return audio_using_screen?"mirroring-audio":"audio-only";
+    // CineBeam: allow authenticated Direct Video when
+    // RAOP holds only an idle transport reservation.
+    if (embedded_audio && !client.empty() &&
+        !has_audio && !mirror &&
+        packets.empty() && !resets.pending() &&
+        !last_audio_arrival.load()) {
+        fprintf(stderr,
+                "[direct-admission] idle-raop coexistence allowed\n");
+        return nullptr;
+    }
     return client.empty()?nullptr:"transport-reserved";
 }
 const char *Receiver::direct_block_reason(bool embedded_audio) {
