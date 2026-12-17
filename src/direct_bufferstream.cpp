@@ -351,6 +351,9 @@ void DirectBufferstream::download(DirectCommand play) {
                                                  mute||split,drain,continuing_init,job->segment);
                 if (cancelled_) return;
                 if(split && !mute && result==DirectError::None) {
+                    // Split audio failures take the explicit split fallback or
+                    // return below; only muxed media can need a second demux.
+                    std::string().swap(response.data);
                     const size_t index=size_t(segment-playlist.segments.begin());
                     const auto& a=audio_playlist.segments[index];
                     if(split_mp4 && split_audio_init.empty()) {

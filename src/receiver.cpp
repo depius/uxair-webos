@@ -297,8 +297,22 @@ bool Receiver::start(const std::string& dir, const Settings& settings) {
         // keep an immutable snapshot alive across replacement/disconnect.
         std::shared_ptr<const std::vector<uint8_t>> cover;
         const auto *bytes=static_cast<const uint8_t *>(buffer);
-        if(length>0 && artwork_supported(bytes,size_t(length)))
+        if(length>0 && artwork_supported(bytes,size_t(length))) {
+            {
+                std::lock_guard<std::mutex> l(r.meta_mutex);
+                cover=r.meta.cover;
+            }
+            if(cover && cover->size()==size_t(length) && !memcmp(cover->data(),bytes,size_t(length))) {
+                std::lock_guard<std::mutex> l(r.meta_mutex);
+                if(r.meta.cover==cover) {
+                    // A repeated album cover can revive stale artwork without
+                    // allocating a second copy or rebuilding the GPU texture.
+                    r.meta.cover_ns=now_ns();++r.meta.generation;
+                    return;
+                }
+            }
             cover=std::make_shared<const std::vector<uint8_t>>(bytes,bytes+length);
+        }
         std::lock_guard<std::mutex> l(r.meta_mutex);
         r.meta.cover=std::move(cover);
         r.meta.cover_ns=now_ns();++r.meta.cover_generation;++r.meta.generation;

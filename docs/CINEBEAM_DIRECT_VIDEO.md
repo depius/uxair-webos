@@ -55,3 +55,11 @@ Report device model, firmware, exact build commit, receiver mode, expected/obser
 ## Credits and distribution
 
 This work extends the existing UxAir Direct Video development rather than implementing a new receiver. Credit to @depius, FDH2/UxPlay (including the FCUP/condensed HLS reference), Daniel Filho and upstream contributors. [Kodi's Starfish implementation](https://github.com/xbmc/xbmc/blob/21.3-Omega/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecStarfish.cpp) informed the decode-target investigation. All original GPL-3.0-or-later notices and dependency attribution are preserved. See [THIRD_PARTY.md](../THIRD_PARTY.md). Use `tools/source-package.py --direct` for the corresponding source distribution.
+
+## CineBeam memory update
+
+The RTP worker now releases superseded artwork and bounds artwork and text before allocation. The music view reuses repeated covers, samples tint from the decoded surface, scales large opaque square covers to their display size and releases textures at session end. Split HLS drops the compressed video response before downloading separate audio.
+
+On an LG HF65LSR, a standalone SDL software-rendering harness replaced a 1024×1024 JPEG 40 times at 1920×1080. Peak process RSS fell from 22,448 to 14,880 KiB. This isolates artwork rendering and excludes live AirPlay, hardware video decoding and GPU memory. Idle receiver PSS remained about 13 MiB. Run `python3 tests/rtp_cover_ownership_test.py` after bootstrapping UxPlay to exercise the pending-buffer handoff under sanitizers.
+
+The updated DEV executable started on the projector. Live music and Direct Video regression testing remain pending. The host MPEG-TS suite passed. The extended fMP4 suite failed the UHD HDR rejection check on macOS, where the demuxer reported unspecified transfer characteristics. HDR support is outside this preview.

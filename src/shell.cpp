@@ -194,6 +194,15 @@ static std::string fit_text(TTF_Font *font,const std::string& s,int max_width) {
     }
     return dots;
 }
+void Shell::release_now_playing() {
+    if(cover_) SDL_DestroyTexture(cover_);
+    if(title_) SDL_DestroyTexture(title_);
+    cover_=title_=nullptr;
+    title_text_.clear();
+    cover_generation_=~uint64_t(0);
+    cover_tint_=uxair_navy;
+}
+
 bool Shell::now_playing(const NowPlayingView& v) {
     int w=0,h=0;SDL_GetRendererOutputSize(renderer,&w,&h);
     bool render_failed=false;
@@ -213,19 +222,37 @@ bool Shell::now_playing(const NowPlayingView& v) {
                 fprintf(stderr,"[now-playing] decoded cover exceeds pixel budget\n");
             }
             if(image) {
-                // the cover's average colour tints the background
-                SDL_Surface *rgba=SDL_ConvertSurfaceFormat(image,SDL_PIXELFORMAT_RGBA32,0);
-                if(rgba&&!SDL_LockSurface(rgba)) {
+                // Sample the original pixels directly. A full-size RGBA copy
+                // for this 32x32 estimate costs up to four MiB.
+                const SDL_PixelFormat* fmt=image->format;
+                const int step=fmt->BytesPerPixel;
+                if(step>=1 && step<=4 && fmt->BitsPerPixel>=8 && !SDL_LockSurface(image)) {
                     uint64_t r=0,g=0,b=0,n=0;
-                    for(int y=0;y<rgba->h;y+=std::max(1,rgba->h/32))
-                        for(int x=0;x<rgba->w;x+=std::max(1,rgba->w/32)) {
-                            const Uint8 *px=static_cast<const Uint8 *>(rgba->pixels)+y*rgba->pitch+x*4;
-                            r+=px[0];g+=px[1];b+=px[2];++n;
+                    for(int y=0;y<image->h;y+=std::max(1,image->h/32))
+                        for(int x=0;x<image->w;x+=std::max(1,image->w/32)) {
+                            const Uint8 *px=static_cast<const Uint8 *>(image->pixels)+y*image->pitch+x*step;
+                            Uint32 pixel=0;
+                            memcpy(&pixel,px,step);
+#if SDL_BYTEORDER == SDL_BIG_ENDIAN
+                            pixel>>=(4-step)*8;
+#endif
+                            Uint8 red,green,blue;
+                            SDL_GetRGB(pixel,fmt,&red,&green,&blue);
+                            r+=red;g+=green;b+=blue;++n;
                         }
-                    SDL_UnlockSurface(rgba);
+                    SDL_UnlockSurface(image);
                     if(n)cover_tint_={Uint8(r/n),Uint8(g/n),Uint8(b/n),255};
                 }
-                if(rgba)SDL_FreeSurface(rgba);
+                // The player displays square artwork at half the screen height.
+                // Keep the original as fallback on old SDL versions.
+                const int side=h/2;
+                if(side>0 && image->w==image->h && image->w>side && !fmt->palette && !fmt->Amask) {
+                    SDL_Surface *small=SDL_CreateRGBSurface(0,side,side,fmt->BitsPerPixel,
+                        fmt->Rmask,fmt->Gmask,fmt->Bmask,0);
+                    if(small && SDL_BlitScaled(image,nullptr,small,nullptr)==0) {
+                        SDL_FreeSurface(image);image=small;
+                    } else if(small) SDL_FreeSurface(small);
+                }
                 cover_=SDL_CreateTextureFromSurface(renderer,image);
                 if(!cover_)fprintf(stderr,"[now-playing] cover texture: %s\n",SDL_GetError());
                 SDL_FreeSurface(image);
@@ -680,4 +707,4 @@ void Shell::screen(const std::string& status,const std::string& pin,int delay) {
     text("Same Wi-Fi network  ·  Quality in Settings  ·  Back to exit",h-80,font_,{145,167,185,255});
     SDL_RenderPresent(renderer);
 }
-Shell::~Shell() {if(cover_)SDL_DestroyTexture(cover_);if(title_)SDL_DestroyTexture(title_);if(np_title_)TTF_CloseFont(np_title_);if(np_artist_)TTF_CloseFont(np_artist_);if(np_album_)TTF_CloseFont(np_album_);if(donation_icon_)SDL_DestroyTexture(donation_icon_);if(donation_qr_)SDL_DestroyTexture(donation_qr_);if(font_)TTF_CloseFont(font_);if(large_)TTF_CloseFont(large_);if(small_)TTF_CloseFont(small_);if(pin_font_)TTF_CloseFont(pin_font_);if(pin_font_small_)TTF_CloseFont(pin_font_small_);TTF_Quit();if(renderer) SDL_DestroyRenderer(renderer); if(window) SDL_DestroyWindow(window); SDL_Quit(); }
+Shell::~Shell() {release_now_playing();if(np_title_)TTF_CloseFont(np_title_);if(np_artist_)TTF_CloseFont(np_artist_);if(np_album_)TTF_CloseFont(np_album_);if(donation_icon_)SDL_DestroyTexture(donation_icon_);if(donation_qr_)SDL_DestroyTexture(donation_qr_);if(font_)TTF_CloseFont(font_);if(large_)TTF_CloseFont(large_);if(small_)TTF_CloseFont(small_);if(pin_font_)TTF_CloseFont(pin_font_);if(pin_font_small_)TTF_CloseFont(pin_font_small_);TTF_Quit();if(renderer) SDL_DestroyRenderer(renderer); if(window) SDL_DestroyWindow(window); SDL_Quit(); }
