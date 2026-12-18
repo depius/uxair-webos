@@ -300,7 +300,6 @@ int main(int argc,char **argv) {
             if(background_enabled)bus.return_to_previous();
         }
         opened=false;have_pending=preserve_pending;
-        if(!preserve_pending) std::vector<uint8_t>().swap(pending.data);
         origin=0;start=0;stall=0;session_started=0;audio_end=0;last_audio_feed_ns=0;configuration.clear();last_ui=0;last_paused=false;audio_started=false;audio_only_playback=false;audio_flush_paused=false;
         session_success=false;session_started_utc=0;observed_width=observed_height=0;hardware_decoder_errors=0;
         nav=UiNavigation();ui_visible=true;np_drawn=np_progress_seen=np_flash=np_tick=np_fed_at=0;np_fed=0;np_anim=false;np_elapsed=0;np_track.clear();

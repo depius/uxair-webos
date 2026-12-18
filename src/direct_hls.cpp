@@ -290,7 +290,7 @@ struct Demuxer {
         avio_context_free(&io);
     }
 
-    bool open(SegmentReader& reader, bool mp4) {
+    bool open(SegmentReader& reader, bool mp4, bool pes_video) {
         const auto* input = av_find_input_format(mp4?"mov":"mpegts");
         if (!input) return false;
         auto* buffer = static_cast<uint8_t*>(av_malloc(16384));
@@ -304,6 +304,9 @@ struct Demuxer {
         // can move DTS backwards after a BipBop B frame, even though the
         // original PES decode times are ordered. AAC uses its own sample clock.
         format->flags |= AVFMT_FLAG_CUSTOM_IO | AVFMT_FLAG_NOFILLIN;
+        // For a split video-only TS the original PES may carry timestamps
+        // which the H.264 parser loses when it splits the access unit.
+        if(pes_video) format->flags |= AVFMT_FLAG_NOPARSE;
         format->max_streams = 8;
         format->probesize = 128 * 1024;
         format->max_probe_packets = 64;
@@ -1003,7 +1006,7 @@ static DirectError demux_packed_aac(const std::string& data,
 
 DirectError direct_demux_segment(const std::string& data,const std::string& init,const std::atomic<bool>& cancelled,
                                AudioDecoder& aac,HlsAudioDecoder& audio,int width,int height,
-                               bool mute,bool drain,bool continuing_init,DirectDemuxedSegment& segment,bool audio_only,int64_t audio_anchor_ns) {
+                               bool mute,bool drain,bool continuing_init,DirectDemuxedSegment& segment,bool audio_only,int64_t audio_anchor_ns,bool pes_video) {
     segment = DirectDemuxedSegment();
     const TimestampWarnings warnings(segment.ffmpeg_timestamp_warnings);
     if (cancelled) return DirectError::FetchCancelled;
@@ -1044,7 +1047,8 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
     bool discard_hevc_rasl=false;
     const AVStream* decoded_stream=nullptr;
     if(mute) segment.audio_fallback="audio-disabled";
-    if (!demux.open(reader,mp4)) return cancelled ? DirectError::FetchCancelled : DirectError::DemuxOpen;
+    if (pes_video && (mp4 || !mute || audio_only)) return DirectError::SegmentContainer;
+    if (!demux.open(reader,mp4,pes_video)) return cancelled ? DirectError::FetchCancelled : DirectError::DemuxOpen;
     if (mp4) {
         segment.tracks=demux.format->nb_streams;
         if (!segment.tracks||segment.tracks>2) return DirectError::Mp4Track;

@@ -84,6 +84,6 @@ struct DirectDemuxedSegment {
 
 DirectError direct_demux_segment(const std::string& data, const std::string& init, const std::atomic<bool>& cancelled,
                                 AudioDecoder& aac,HlsAudioDecoder& audio,int width,int height,
-                                bool mute,bool drain,bool continuing_init,DirectDemuxedSegment& segment, bool audio_only=false, int64_t audio_anchor_ns=0);
+                                bool mute,bool drain,bool continuing_init,DirectDemuxedSegment& segment, bool audio_only=false, int64_t audio_anchor_ns=0, bool pes_video=false);
 // Install before starting playback threads. Unrelated FFmpeg logs retain the default callback.
 void direct_hls_log_setup();

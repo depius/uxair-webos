@@ -216,6 +216,14 @@ HlsFetch HlsRelay::fetch(const std::string& uri,size_t limit,bool manifest,HlsRa
         curl_easy_setopt(curl,CURLOPT_NOPROGRESS,0L);curl_easy_setopt(curl,CURLOPT_XFERINFOFUNCTION,progress);curl_easy_setopt(curl,CURLOPT_XFERINFODATA,&running_);
         curl_easy_setopt(curl,CURLOPT_USERAGENT,"UxAir/1.4");
         auto code=curl_easy_perform(curl);long status=0;curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);
+        if(code!=CURLE_OK) {
+            double dns=0,connect=0,tls=0;
+            curl_easy_getinfo(curl,CURLINFO_NAMELOOKUP_TIME,&dns);
+            curl_easy_getinfo(curl,CURLINFO_CONNECT_TIME,&connect);
+            curl_easy_getinfo(curl,CURLINFO_APPCONNECT_TIME,&tls);
+            fprintf(stderr,"[cinebeam-net] code=%d dns-ms=%.0f connect-ms=%.0f tls-ms=%.0f bytes=%zu\n",
+                    int(code),dns*1000,connect*1000,tls*1000,buffer.data.size());
+        }
         result.http_status=int(status);
         char *location=nullptr,*type=nullptr;curl_easy_getinfo(curl,CURLINFO_REDIRECT_URL,&location);curl_easy_getinfo(curl,CURLINFO_CONTENT_TYPE,&type);
         std::string next=location?location:"";result.type=type?type:"application/octet-stream";

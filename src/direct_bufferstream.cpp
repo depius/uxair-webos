@@ -326,7 +326,8 @@ void DirectBufferstream::download(DirectCommand play) {
                 }
                 download_stage_ = DirectStage::SegmentFetch;
                 auto response = network_.fetch(segment->url, 8 * 1024 * 1024,false,segment->range);
-                if(split_mp4 && !cancelled_ && !response.cancelled &&
+                if((split_mp4 || (play.encrypted && !prepared && !split && response.http_status==0)) &&
+                   !cancelled_ && !response.cancelled &&
                    response.status==504 && !response.limit_exceeded && !response.range_rejected &&
                    (response.http_status==0 || response.http_status==200 || response.http_status==206)) {
                     fprintf(stderr,"[split-fmp4] stage=video-fetch-retry index=%zu reason=timeout attempt=2\n",
@@ -338,6 +339,9 @@ void DirectBufferstream::download(DirectCommand play) {
                 if (response.status != 200) {
                     const auto error=fetch_error(response);
                     if(!prepared && retry_missing(response,error)) break;
+                    if(!prepared && play.encrypted && !split && attempt<2 &&
+                       error==DirectError::FetchTimeout && !response.http_status &&
+                       retry_variant(error,"segment-timeout")) break;
                     download_error_=error; return;
                 }
                 download_stage_ = DirectStage::SegmentDemux;
@@ -350,10 +354,14 @@ void DirectBufferstream::download(DirectCommand play) {
                 auto result=direct_demux_segment(response.data,init,cancelled_,aac,audio,width,height,
                                                  mute||split,drain,continuing_init,job->segment);
                 if (cancelled_) return;
+                if(split && !split_mp4 && result==DirectError::VideoTimestamp &&
+                   !strcmp(job->segment.timestamp_problem,"missing-pts") && !cancelled_) {
+                    result=direct_demux_segment(response.data,init,cancelled_,aac,audio,width,height,
+                                                true,drain,continuing_init,job->segment,false,0,true);
+                    if(prepared<2) fprintf(stderr,"[cinebeam-ts] PES retry result=%s packets=%u problem=%s\n",
+                        direct_error_name(result),job->segment.video_packets,job->segment.timestamp_problem);
+                }
                 if(split && !mute && result==DirectError::None) {
-                    // Split audio failures take the explicit split fallback or
-                    // return below; only muxed media can need a second demux.
-                    std::string().swap(response.data);
                     const size_t index=size_t(segment-playlist.segments.begin());
                     const auto& a=audio_playlist.segments[index];
                     if(split_mp4 && split_audio_init.empty()) {
@@ -711,6 +719,16 @@ void DirectBufferstream::progress_log(const char* stage, const char* reason, int
             video.accepted&&audio.accepted?(long long)(video.last_pts-audio.last_pts)/1000000:-1LL,retained_bytes);
 }
 
+// Kinopoisk also serves muxed AVC/TS. On CineBeam it needs the same
+// PCM headroom and fresh decoder after pause as the HEVC/fMP4 path.
+static bool cinebeam_https_pcm(const std::string& uri, const char* codec,
+                               const char* container, int width, int height) {
+    return uri.compare(0,8,"https://")==0 && width>0 && width<=1920 &&
+           height>0 && height<=1080 && codec && container &&
+           ((!strcmp(codec,"hevc") && !strcmp(container,"fmp4")) ||
+            (!strcmp(codec,"h264") && !strcmp(container,"mpegts")));
+}
+
 void DirectBufferstream::feed_packets(int64_t now) {
     const bool preroll = !presented_;
     if (preroll && now < preroll_at_) return;
@@ -719,10 +737,8 @@ void DirectBufferstream::feed_packets(int64_t now) {
     // requested Starfish audio source buffer of 131072 bytes.
     const bool cinebeam_hls = play_.encrypted && audio_enabled_ &&
             (direct_mlhls_uri(play_.uri) ||
-             (play_.uri.compare(0,8,"https://")==0 &&
-              !strcmp(status_.codec,"hevc") && !strcmp(status_.container,"fmp4") &&
-              status_.width>0 && status_.width<=1920 &&
-              status_.height>0 && status_.height<=1080));
+             cinebeam_https_pcm(play_.uri,status_.codec,status_.container,
+                                status_.width,status_.height));
     const int64_t lead = cinebeam_hls ? 550000000LL : feed_lead;
     // Feed the reference pictures as well as the pictures at the target.
     // The target is a native presentation gate, not a synthetic position.
@@ -849,10 +865,8 @@ bool DirectBufferstream::control(const DirectCommand& command, int64_t now) {
             presented_ && !eos_ && status_.state != DirectState::Error &&
             play_.encrypted && audio_enabled_ &&
             (direct_mlhls_uri(play_.uri) ||
-             (play_.uri.compare(0,8,"https://")==0 &&
-              !strcmp(status_.codec,"hevc") && !strcmp(status_.container,"fmp4") &&
-              status_.width>0 && status_.width<=1920 &&
-              status_.height>0 && status_.height<=1080))) {
+             cinebeam_https_pcm(play_.uri,status_.codec,status_.container,
+                                status_.width,status_.height))) {
             const double target = seek_due_ ? seek_position_ : double(position_ns_ + clock_ns_) / second;
             fprintf(stderr,"[cinebeam-resume] stage=decoder-restart generation=%llu decoder=%llu target=%.3f lead-ms=550\n",
                     (unsigned long long)play_.generation,(unsigned long long)decoder_generation_,target);
@@ -998,11 +1012,9 @@ DirectSnapshot DirectBufferstream::tick(int64_t now) {
     // At EOF (e.g. a seek into the final segment) one job is sufficient.
     // The existing startup timeout and download-error path remain active.
     const bool cinebeam_prefetch = !opened_ && more_available && current_ &&
-        play_.encrypted && play_.uri.compare(0,8,"https://")==0 &&
-        current_->audio_enabled && current_->segment.hevc &&
-        !strcmp(current_->segment.container,"fmp4") &&
-        current_->segment.width>0 && current_->segment.width<=1920 &&
-        current_->segment.height>0 && current_->segment.height<=1080;
+        play_.encrypted && current_->audio_enabled &&
+        cinebeam_https_pcm(play_.uri,current_->segment.video_codec_name,current_->segment.container,
+                           current_->segment.width,current_->segment.height);
     const bool prefetch_wait = cinebeam_prefetch &&
         segments_prepared_.load()<2 && !finished_.load();
     if (!opened_ && (!more_available || prefetch_wait)) status_.stage = download_stage_.load();
@@ -1022,9 +1034,8 @@ DirectSnapshot DirectBufferstream::tick(int64_t now) {
             play_.origin==DirectOrigin::SenderSeek && play_.position_seconds &&
             !paused_ && current_->audio_enabled &&
             (direct_mlhls_uri(play_.uri) ||
-             (play_.uri.compare(0,8,"https://")==0 && current_->segment.hevc &&
-              !strcmp(current_->segment.container,"fmp4") &&
-              current_->segment.width<=1920 && current_->segment.height<=1080))) {
+             cinebeam_https_pcm(play_.uri,current_->segment.video_codec_name,current_->segment.container,
+                                current_->segment.width,current_->segment.height))) {
             const int64_t requested=int64_t(play_.position*second);
             const int64_t offset=requested-position_ns_;
             if (offset>0 && offset<=8*second && requested<current_->interval_end_ns &&
