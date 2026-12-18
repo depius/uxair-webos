@@ -628,10 +628,12 @@ bool direct_mp4_init_is_av1(const std::string& init) {
     return mvex && entries==1;
 }
 
-DirectError direct_parse_playlist(const std::string& text, const std::string& base, DirectPlaylist& playlist) {
+DirectError direct_parse_playlist(const std::string& text, const std::string& base, DirectPlaylist& playlist,
+                                 bool authenticated_child) {
     playlist = DirectPlaylist();
-    if (text.size() > 256 * 1024) {
-        fprintf(stderr,"[hls-limit] reason=manifest-bytes actual=%zu max=262144\n",text.size());
+    const auto limit=direct_playlist_limit(base,authenticated_child);
+    if (text.size() > limit) {
+        fprintf(stderr,"[hls-limit] reason=manifest-bytes actual=%zu max=%zu\n",text.size(),limit);
         return DirectError::StreamLimit;
     }
     if (text.find('\0') != std::string::npos || text.find("{$") != std::string::npos) return DirectError::PlaylistSyntax;

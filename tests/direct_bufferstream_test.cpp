@@ -652,6 +652,23 @@ int main(int argc, char** argv) {
         return 0;
     }
     DirectPlaylist selected;
+    {
+        // Long VOD playlists can contain a signed URL per segment.
+        std::string media = "#EXTM3U\n";
+        for (int i=0; i<512; ++i)
+            media += "#EXTINF:6,\npart" + std::to_string(i) + ".ts?sig=" + std::string(600,'x') + "\n";
+        media += "#EXT-X-ENDLIST\n";
+        const std::string url = "https://example.org/media.m3u8";
+        assert(media.size()>256*1024);
+        assert(direct_parse_playlist(media,url,selected)==DirectError::StreamLimit);
+        assert(direct_parse_playlist(media,url,selected,true)==DirectError::None);
+        assert(selected.segments.size()==512);
+        assert(direct_parse_playlist(media,base+"/media.m3u8",selected,true)==DirectError::StreamLimit);
+        media.resize(2*1024*1024,'\n');
+        assert(direct_parse_playlist(media,url,selected,true)==DirectError::None);
+        assert(direct_parse_playlist(media+"\n",url,selected,true)==DirectError::StreamLimit);
+        puts("PASS: large HTTPS VOD playlist and byte limits");
+    }
     const std::string master = "#EXTM3U\n"
         "#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720,CODECS=\"avc1.42c01f,mp4a.40.2\"\n"
         "variants/main.m3u8?token=PRIVATE\n"

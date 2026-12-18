@@ -30,8 +30,14 @@ struct DirectPlaylist {
     int64_t duration_ns = 0;
 };
 
+// Only authenticated HTTPS child playlists can use the larger VOD budget.
+inline size_t direct_playlist_limit(const std::string& url, bool authenticated_child) {
+    return authenticated_child && url.compare(0,8,"https://")==0 ? 2*1024*1024 : 256*1024;
+}
+
 bool direct_mp4_init_is_av1(const std::string& init);
-DirectError direct_parse_playlist(const std::string& text, const std::string& base, DirectPlaylist& playlist);
+DirectError direct_parse_playlist(const std::string& text, const std::string& base, DirectPlaylist& playlist,
+                                 bool authenticated_child=false);
 
 struct DirectAccessUnit {
     std::vector<uint8_t> data;

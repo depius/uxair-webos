@@ -175,7 +175,9 @@ void DirectBufferstream::download(DirectCommand play) {
             };
             for (unsigned level = 0; ; ++level) {
                 download_stage_ = DirectStage::ManifestFetch;
-                const auto manifest = network_.fetch(play.uri,256*1024,true,{},attempt?"alternate-media":level?"variant-media":"entry");
+                const bool child = play.encrypted && (level || attempt);
+                const auto manifest = network_.fetch(play.uri,direct_playlist_limit(play.uri,child),
+                                                     true,{},attempt?"alternate-media":level?"variant-media":"entry");
                 if (cancelled_) return;
                 download_http_=manifest.http_status;
                 if (manifest.status != 200) {
@@ -184,12 +186,12 @@ void DirectBufferstream::download(DirectCommand play) {
                     download_error_=error; return;
                 }
                 download_stage_ = DirectStage::PlaylistParse;
-                const auto parsed = direct_parse_playlist(manifest.data, manifest.url, playlist);
+                const auto parsed = direct_parse_playlist(manifest.data, manifest.url, playlist, child);
                 const char* type = !playlist.variants.empty() || parsed == DirectError::PlaylistVariant ||
                     (level==0 && parsed==DirectError::VideoCodec) ? "master" :
                     !playlist.segments.empty() ? "media" : "unknown";
-                std::fprintf(stderr, "[direct-hls] stage=playlist-parse depth=%u playlist=%s segments=%zu reason=%s tag=%s\n",
-                             level, type, playlist.segments.size(), direct_error_name(parsed),
+                std::fprintf(stderr, "[direct-hls] stage=playlist-parse depth=%u bytes=%zu playlist=%s segments=%zu reason=%s tag=%s\n",
+                             level, manifest.data.size(), type, playlist.segments.size(), direct_error_name(parsed),
                              playlist.diagnostic_tag.empty() ? "none" : playlist.diagnostic_tag.c_str());
                 if (parsed != DirectError::None) { download_error_ = parsed; return; }
                 if (playlist.variants.empty()) {
@@ -214,14 +216,15 @@ void DirectBufferstream::download(DirectCommand play) {
             DirectPlaylist audio_playlist;
             bool split_mp4=false;
             if(split) {
-                const auto audio_manifest=network_.fetch(external->second,256*1024,true,{},"split-audio");
+                const auto audio_manifest=network_.fetch(external->second,
+                    direct_playlist_limit(external->second,play.encrypted),true,{},"split-audio");
                 if(cancelled_) return;
                 if(audio_manifest.status!=200) {
                     download_error_=fetch_error(audio_manifest);
                     fprintf(stderr,"[split-audio] stage=manifest-fetch status=%d\n",audio_manifest.status);
                     return;
                 }
-                const auto audio_result=direct_parse_playlist(audio_manifest.data,audio_manifest.url,audio_playlist);
+                const auto audio_result=direct_parse_playlist(audio_manifest.data,audio_manifest.url,audio_playlist,play.encrypted);
                 fprintf(stderr,"[split-audio] stage=playlist-parse reason=%s segments=%zu maps=%zu duration-ms=%lld first-ms=%lld\n",
                         direct_error_name(audio_result),audio_playlist.segments.size(),audio_playlist.maps.size(),
                         (long long)(audio_playlist.duration_ns/1000000),
