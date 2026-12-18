@@ -75,6 +75,30 @@ std::string attribute(const std::string& line, const char* key) {
     return {};
 }
 
+// YouTube's condensed URLs encode a sequence of path parameter values.
+static std::string expand_yt_segment(const std::string& base,
+                                     const std::string& prefix,
+                                     const std::vector<std::string>& params,
+                                     const std::string& line) {
+    if (base.compare(0,8,"https://") != 0 || !direct_uri_valid(base) ||
+        base.find('?') != std::string::npos || params.empty() ||
+        prefix.empty() || !starts(line,prefix.c_str())) return {};
+    std::string url=base;
+    if(url.back()!='/') url+='/';
+    size_t pos=prefix.size();
+    for(size_t i=0;i<params.size();++i) {
+        const auto end=i+1==params.size()?line.size():line.find('/',pos);
+        if(end==std::string::npos || end<=pos || params[i].empty()) return {};
+        const auto value=line.substr(pos,end-pos);
+        if(value=="." || value==".." || value.find_first_of("\\#")!=std::string::npos) return {};
+        url+=params[i]+"/"+value;
+        if(i+1<params.size()) url+='/';
+        pos=end+1;
+        if(url.size()>4096) return {};
+    }
+    return direct_uri_valid(url)?url:std::string();
+}
+
 struct VariantCapability {
     double peak=0, average=0, fps=0;
     int width=0, height=0;
@@ -266,7 +290,7 @@ struct Demuxer {
         avio_context_free(&io);
     }
 
-    bool open(SegmentReader& reader, bool mp4) {
+    bool open(SegmentReader& reader, bool mp4, bool pes_video) {
         const auto* input = av_find_input_format(mp4?"mov":"mpegts");
         if (!input) return false;
         auto* buffer = static_cast<uint8_t*>(av_malloc(16384));
@@ -280,6 +304,9 @@ struct Demuxer {
         // can move DTS backwards after a BipBop B frame, even though the
         // original PES decode times are ordered. AAC uses its own sample clock.
         format->flags |= AVFMT_FLAG_CUSTOM_IO | AVFMT_FLAG_NOFILLIN;
+        // For a split video-only TS the original PES may carry timestamps
+        // which the H.264 parser loses when it splits the access unit.
+        if(pes_video) format->flags |= AVFMT_FLAG_NOPARSE;
         format->max_streams = 8;
         format->probesize = 128 * 1024;
         format->max_probe_packets = 64;
@@ -601,9 +628,14 @@ bool direct_mp4_init_is_av1(const std::string& init) {
     return mvex && entries==1;
 }
 
-DirectError direct_parse_playlist(const std::string& text, const std::string& base, DirectPlaylist& playlist) {
+DirectError direct_parse_playlist(const std::string& text, const std::string& base, DirectPlaylist& playlist,
+                                 bool authenticated_child) {
     playlist = DirectPlaylist();
-    if (text.size() > 256 * 1024) return DirectError::StreamLimit;
+    const auto limit=direct_playlist_limit(base,authenticated_child);
+    if (text.size() > limit) {
+        fprintf(stderr,"[hls-limit] reason=manifest-bytes actual=%zu max=%zu\n",text.size(),limit);
+        return DirectError::StreamLimit;
+    }
     if (text.find('\0') != std::string::npos || text.find("{$") != std::string::npos) return DirectError::PlaylistSyntax;
     std::istringstream lines(text);
     std::string line;
@@ -612,6 +644,10 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
     struct Variant { std::string url, audio; VariantCapability capability; unsigned index; };
     std::vector<Variant> candidates;
     std::map<std::string,bool> audio_groups;
+    struct ExternalAudio { std::string uri; bool preferred=false; };
+    std::map<std::string,ExternalAudio> external_groups;
+    const bool https_split=starts(base,"https://");
+    const bool split_probe=direct_mlhls_uri(base)||https_split;
     std::string variant_audio;
     VariantCapability capability;
     int64_t duration = 0;
@@ -619,20 +655,56 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
     bool unsupported_video = false;
     unsigned init=0, period=0;
     HlsRange next_range;
+    std::string yt_base, yt_prefix;
+    std::vector<std::string> yt_params;
+    unsigned yt_expanded=0;
     while (std::getline(lines, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty()) continue;
-        if (line.size() > 8192) return DirectError::StreamLimit;
+        // SESSION-DATA is descriptive master-playlist metadata. Do not
+        // interpret its VALUE or fetch its URI. The total manifest cap stays.
+        if (starts(line,"#EXT-X-SESSION-DATA:") && !waiting_variant &&
+            !duration && !end && !init && !period && !next_range.length &&
+            playlist.segments.empty()) {
+            if (line.size() > 8192)
+                fprintf(stderr,"[hls-metadata] tag=SESSION-DATA bytes=%zu action=ignored\n",line.size());
+            continue;
+        }
+        if (line.size() > 8192) {
+            const auto tag=line[0]=='#'?line.substr(0,line.find(':')):std::string();
+            const bool safe_tag=!tag.empty() && tag.size()<=48 &&
+                tag.find_first_not_of("#-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==std::string::npos;
+            playlist.diagnostic_tag=safe_tag?tag:"line-limit";
+            fprintf(stderr,"[hls-limit] reason=line-bytes tag=%s actual=%zu max=8192\n",
+                    playlist.diagnostic_tag.c_str(),line.size());
+            return DirectError::StreamLimit;
+        }
         if (line[0] != '#') {
             if (end || (master && !waiting_variant) || (!master && duration == 0)) return DirectError::PlaylistSyntax;
-            const auto url = HlsRelay::resolve(base, line);
+            const bool condensed=!yt_base.empty() && !master && starts(line,yt_prefix.c_str());
+            const auto url=condensed?expand_yt_segment(yt_base,yt_prefix,yt_params,line):HlsRelay::resolve(base,line);
+            if(condensed) {
+                if(url.empty()) {
+                    fprintf(stderr,"[yt-condensed] stage=expand result=invalid\n");
+                    return DirectError::PlaylistSyntax;
+                }
+                ++yt_expanded;
+            }
+            if(!master && direct_mlhls_uri(url)) {
+                fprintf(stderr,"[yt-condensed] stage=segment-uri result=virtual-unresolved tag=%d\n",int(!yt_base.empty()));
+                return DirectError::PlaylistSyntax;
+            }
             if (url.empty()) return DirectError::PlaylistSyntax;
             if (master) {
                 candidates.push_back({url,variant_audio,capability,variants});
                 waiting_variant = false;
             } else {
-                if (playlist.segments.size() >= 4096 || playlist.duration_ns > 24 * 60 * 60 * second - duration)
+                if (playlist.segments.size() >= 4096 || playlist.duration_ns > 24 * 60 * 60 * second - duration) {
+                    playlist.diagnostic_tag="segment-limit";
+                    fprintf(stderr,"[hls-limit] reason=segment-count-or-duration segments=%zu duration-ms=%lld\n",
+                            playlist.segments.size(),(long long)(playlist.duration_ns/1000000));
                     return DirectError::StreamLimit;
+                }
                 if (period&&!init) return DirectError::PlaylistDiscontinuity;
                 if (!resolve_range(next_range,url,playlist.segments)) return DirectError::PlaylistByteRange;
                 DirectSegment segment;
@@ -643,9 +715,33 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
                 playlist.duration_ns += duration;
                 duration = 0;
             }
+        } else if (starts(line,"#YT-EXT-CONDENSED-URL:") || starts(line,"#YT-EXT-CONDENSED-URI:")) {
+            if(!direct_mlhls_uri(base) || master || end || duration || !playlist.segments.empty() || !yt_base.empty())
+                return DirectError::PlaylistSyntax;
+            yt_base=attribute(line,"BASE-URI");
+            yt_prefix=attribute(line,"PREFIX");
+            const auto raw=attribute(line,"PARAMS");
+            if(yt_base.compare(0,8,"https://")!=0 || !direct_uri_valid(yt_base) || yt_base.find('?')!=std::string::npos ||
+               yt_prefix.empty() || yt_prefix.size()>64 || yt_prefix.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-/")!=std::string::npos ||
+               raw.empty() || raw.size()>1024) return DirectError::PlaylistSyntax;
+            for(size_t pos=0;;) {
+                const auto comma=raw.find(',',pos);
+                const auto param=raw.substr(pos,comma-pos);
+                if(param.empty() || param.size()>64 || yt_params.size()>=32 ||
+                   param.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::string::npos)
+                    return DirectError::PlaylistSyntax;
+                yt_params.push_back(param);
+                if(comma==std::string::npos) break;
+                pos=comma+1;
+            }
+            fprintf(stderr,"[yt-condensed] stage=header params=%zu prefix-bytes=%zu\n",yt_params.size(),yt_prefix.size());
         } else if (starts(line, "#EXT-X-STREAM-INF:")) {
             if (end || duration || waiting_variant || init || period || next_range.length || !playlist.segments.empty()) return DirectError::PlaylistSyntax;
-            if (++variants > 32) return DirectError::StreamLimit;
+            if (++variants > 256) {
+                playlist.diagnostic_tag="#EXT-X-STREAM-INF";
+                fprintf(stderr,"[hls-limit] reason=variant-count actual=%u max=256\n",variants);
+                return DirectError::StreamLimit;
+            }
             master = waiting_variant = true;
             capability=b7_variant_capability(line);
             unsupported_video |= capability.rejection &&
@@ -657,7 +753,18 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
             if (attribute(line,"TYPE")=="AUDIO") {
                 const auto group=attribute(line,"GROUP-ID");
                 if (group.empty()||group.size()>128||audio_groups.size()>=64) return DirectError::PlaylistSyntax;
-                audio_groups[group] |= attribute(line,"URI").empty();
+                const auto raw=attribute(line,"URI");
+                audio_groups[group] |= raw.empty();
+                if(split_probe && !raw.empty()) {
+                    const auto resolved=HlsRelay::resolve(base,raw);
+                    if(!resolved.empty()) {
+                        const bool preferred=attribute(line,"DEFAULT")=="YES";
+                        auto& choice=external_groups[group];
+                        if(choice.uri.empty() || (preferred && !choice.preferred)) {
+                            choice.uri=resolved;choice.preferred=preferred;
+                        }
+                    }
+                }
             }
         } else if (starts(line,"#EXT-X-MAP:")) {
             if (master||end) return DirectError::PlaylistSyntax;
@@ -673,7 +780,10 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
                 return map.url==other.url&&map.range==other.range;
             });
             if (prior==playlist.maps.end()) {
-                if (playlist.maps.size()>=64) return DirectError::StreamLimit;
+                if (playlist.maps.size()>=64) {
+                    fprintf(stderr,"[hls-limit] reason=map-count actual=%zu max=64\n",playlist.maps.size()+1);
+                    return DirectError::StreamLimit;
+                }
                 playlist.maps.push_back(std::move(map));init=unsigned(playlist.maps.size());
             } else init=unsigned(prior-playlist.maps.begin()+1);
         } else if (starts(line,"#EXT-X-BYTERANGE:")) {
@@ -687,7 +797,11 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
             double parsed = 0;
             if (master || end || duration || !decimal(line.substr(8, line.find(',') - 8), parsed) || parsed < 0.01)
                 return DirectError::PlaylistSyntax;
-            if (parsed > 12) return DirectError::StreamLimit;
+            if (parsed > 12) {
+                playlist.diagnostic_tag="#EXTINF";
+                fprintf(stderr,"[hls-limit] reason=segment-duration actual=%.3f max=12\n",parsed);
+                return DirectError::StreamLimit;
+            }
             duration = int64_t(std::llround(parsed * second));
         } else if (line == "#EXT-X-ENDLIST") {
             if (master || duration || end) return DirectError::PlaylistSyntax;
@@ -730,7 +844,23 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
                 const auto group=audio_groups.find(variant.audio);
                 if(group==audio_groups.end()||!group->second) {
                     external_audio=true;
-                    reason="separate-audio";
+                    const auto external=external_groups.find(variant.audio);
+                    const bool avc=!strcmp(variant.capability.codec,"h264");
+                    const bool hevc_hd=https_split &&
+                        !strcmp(variant.capability.codec,"hevc") &&
+                        variant.capability.width>0 &&
+                        variant.capability.height>0 &&
+                        variant.capability.width<=1920 &&
+                        variant.capability.height<=1080;
+                    if(split_probe && (avc||hevc_hd) &&
+                       external!=external_groups.end() &&
+                       !external->second.uri.empty() &&
+                       (!https_split ||
+                        (starts(variant.url,"https://") &&
+                         starts(external->second.uri,"https://")))) {
+                        playlist.separate_audio[variant.url]=external->second.uri;
+                        fprintf(stderr,"[direct-hls] stage=split-probe ordinal=%u codec=%s mode=split\n",variant.index,variant.capability.codec);
+                    } else reason="separate-audio";
                 }
             }
             if(reason) fprintf(stderr,"[direct-hls] stage=variant-declaration ordinal=%u codec=%s result=%s\n",
@@ -759,21 +889,132 @@ DirectError direct_parse_playlist(const std::string& text, const std::string& ba
             }
         }
         if(!playlist.variants.empty()) return DirectError::None;
+        if(split_probe && external_audio) return DirectError::SeparateAudio;
         if(unsupported_video) return DirectError::VideoCodec;
         return external_audio?DirectError::SeparateAudio:DirectError::PlaylistVariant;
     }
+    if(yt_expanded) fprintf(stderr,"[yt-condensed] stage=expanded segments=%u\n",yt_expanded);
     if (playlist.segments.empty()) return period?DirectError::PlaylistDiscontinuity:DirectError::PlaylistSyntax;
     return end ? DirectError::None : DirectError::PlaylistLive;
 }
 
+// Packed Audio HLS (RFC 8216): ID3 PRIV transport timestamp + ADTS AAC.
+// This helper accepts clear AAC-LC only and never opens a URL or reads a key.
+static DirectError demux_packed_aac(const std::string& data,
+        const std::atomic<bool>& cancelled,AudioDecoder& aac,
+        int64_t video_anchor,DirectDemuxedSegment& out) {
+    const auto* p=reinterpret_cast<const uint8_t*>(data.data());
+    const size_t n=data.size();
+    size_t off=0;
+    bool stamped=false;
+    uint64_t ticks=0;
+    const auto syncsafe=[](const uint8_t* b,uint32_t& v) {
+        if((b[0]|b[1]|b[2]|b[3])&0x80) return false;
+        v=(uint32_t(b[0])<<21)|(uint32_t(b[1])<<14)|(uint32_t(b[2])<<7)|b[3];
+        return true;
+    };
+    while(n-off>=3 && !memcmp(p+off,"ID3",3)) {
+        if(cancelled) return DirectError::FetchCancelled;
+        if(n-off<10) return DirectError::SegmentContainer;
+        const auto* tag=p+off;
+        uint32_t size=0;
+        // Reject unsupported unsynchronization, extended headers and footers.
+        if((tag[3]!=3 && tag[3]!=4)||tag[5]||!syncsafe(tag+6,size)||
+           size>65536||size>n-off-10) return DirectError::SegmentContainer;
+        size_t pos=10, end=10+size;
+        while(end-pos>=10 && tag[pos]) {
+            const auto* frame=tag+pos;
+            uint32_t len=0;
+            if(tag[3]==4) { if(!syncsafe(frame+4,len)) return DirectError::SegmentContainer; }
+            else len=AV_RB32(frame+4);
+            if(len>end-pos-10) return DirectError::SegmentContainer;
+            if(!memcmp(frame,"PRIV",4) && !frame[8] && !frame[9]) {
+                static const char owner[]="com.apple.streaming.transportStreamTimestamp";
+                const auto* body=frame+10;
+                if(len==sizeof(owner)+8 && !memcmp(body,owner,sizeof(owner))) {
+                    const uint64_t value=AV_RB64(body+sizeof(owner));
+                    if(value>>33 || (stamped && ticks!=value)) return DirectError::AudioTimestamp;
+                    ticks=value;stamped=true;
+                }
+            }
+            pos+=10+len;
+        }
+        off+=10+size;
+    }
+    if(n-off<7 || p[off]!=0xff || (p[off+1]&0xf6)!=0xf0) {
+        const char* shape=n>=8&&!memcmp(p+4,"ftyp",4)?"iso-bmff":
+            n>=8&&!memcmp(p+4,"moof",4)?"fmp4":
+            n>=4&&!memcmp(p,"OggS",4)?"ogg":
+            n>=4&&!memcmp(p,"RIFF",4)?"riff":
+            n>=3&&!memcmp(p,"ID3",3)?"id3-non-adts":"unknown";
+        fprintf(stderr,"[packed-aac] stage=probe shape=%s bytes=%zu\n",shape,n);
+        return DirectError::SegmentContainer;
+    }
+    out.container="packed-aac";
+    out.audio_codec=AV_CODEC_ID_AAC;out.audio_codec_name="aac";
+    // Prefer the sender's 33-bit MPEG clock; unwrap near the video timeline.
+    // A raw ADTS segment has no timestamps. Its first sample is provisionally
+    // anchored to the corresponding video segment's first presentation time.
+    int64_t anchor=video_anchor;
+    if(stamped) {
+        constexpr int64_t wrap=INT64_C(1)<<33;
+        const int64_t near=av_rescale_q(video_anchor,AVRational{1,int(second)},AVRational{1,90000});
+        int64_t candidate=int64_t(ticks)+(near/wrap)*wrap;
+        if(candidate-near>wrap/2) candidate-=wrap;
+        if(near-candidate>wrap/2) candidate+=wrap;
+        anchor=av_rescale_q(candidate,AVRational{1,90000},AVRational{1,int(second)});
+    }
+    fprintf(stderr,"[packed-aac] stage=clock source=%s delta-ns=%lld\n",
+            stamped?"id3-priv":"video-segment-anchor",(long long)(anchor-video_anchor));
+    if(anchor< -second || anchor>2*24*60*60*second ||
+       std::abs(anchor-video_anchor)>500000000) return DirectError::AudioTimestamp;
+    int64_t samples=0;
+    while(off<n) {
+        if(cancelled) return DirectError::FetchCancelled;
+        if(n-off<7 || ++out.audio_input_packets>max_segment_packets) return DirectError::AudioCodec;
+        const auto* h=p+off;
+        const size_t len=((size_t(h[3])&3)<<11)|(size_t(h[4])<<3)|(h[5]>>5);
+        if(len<7 || len>n-off) return DirectError::AudioCodec;
+        AVPacket packet={};packet.data=const_cast<uint8_t*>(h);packet.size=int(len);
+        const auto cfg=adts_aac_lc(packet);
+        if(!cfg.sample_rate || (out.aac_sample_rate &&
+           (out.aac_sample_rate!=cfg.sample_rate || out.aac_channels!=cfg.channels)))
+            return DirectError::AudioCodec;
+        out.aac_sample_rate=cfg.sample_rate;out.aac_channels=cfg.channels;
+        DirectAccessUnit unit;
+        if(!aac.decode_adts(h,len,unit.data)) return DirectError::AudioCodec;
+        off+=len;++out.audio_decoded_packets;
+        if(unit.data.empty()) {
+            if(++out.aac_without_pcm>8) return DirectError::AudioCodec;
+            continue;
+        }
+        if(unit.data.size()%4 || unit.data.size()>max_segment_bytes-out.bytes)
+            return DirectError::StreamLimit;
+        const auto scale=[](int64_t count){return av_rescale_q(count,AVRational{1,44100},AVRational{1,int(second)});};
+        unit.pts_ns=unit.dts_ns=anchor+scale(samples);
+        const auto count=int64_t(unit.data.size()/4);
+        unit.duration_ns=scale(samples+count)-scale(samples);
+        samples+=count;
+        if(samples>13*44100 || unit.duration_ns<=0 || unit.duration_ns>second) return DirectError::StreamLimit;
+        if(!out.audio_packets++) out.first_pcm_bytes=unit.data.size();
+        out.bytes+=unit.data.size();out.packets.push_back(std::move(unit));
+    }
+    if(!out.audio_packets) return DirectError::AudioCodec;
+    out.audio_frames=out.audio_packets;
+    fprintf(stderr,"[packed-aac] stage=decoded rate=%d channels=%d frames=%u pcm-samples=%lld\n",
+            out.aac_sample_rate,out.aac_channels,out.audio_packets,(long long)samples);
+    return DirectError::None;
+}
+
 DirectError direct_demux_segment(const std::string& data,const std::string& init,const std::atomic<bool>& cancelled,
                                AudioDecoder& aac,HlsAudioDecoder& audio,int width,int height,
-                               bool mute,bool drain,bool continuing_init,DirectDemuxedSegment& segment) {
+                               bool mute,bool drain,bool continuing_init,DirectDemuxedSegment& segment,bool audio_only,int64_t audio_anchor_ns,bool pes_video) {
     segment = DirectDemuxedSegment();
     const TimestampWarnings warnings(segment.ffmpeg_timestamp_warnings);
     if (cancelled) return DirectError::FetchCancelled;
     if (data.size() > max_segment_bytes) return DirectError::StreamLimit;
     const bool mp4=!init.empty();
+    if(audio_only && mute) return DirectError::SeparateAudio;
     Mp4Times clocks;
     if (mp4) {
         segment.container="fmp4";
@@ -791,6 +1032,7 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
         probe.buf_size = int(probe_size);
         const auto* input = av_probe_input_format3(&probe, 1, &segment.probe_score);
         if (!input || std::strcmp(input->name, "mpegts")) {
+            if(audio_only) return demux_packed_aac(data,cancelled,aac,audio_anchor_ns,segment);
             if (data.size() >= 8 && (!data.compare(4, 4, "styp") || !data.compare(4, 4, "moof") ||
                                    !data.compare(4, 4, "sidx"))) {
                 segment.container = "fmp4";
@@ -807,7 +1049,8 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
     bool discard_hevc_rasl=false;
     const AVStream* decoded_stream=nullptr;
     if(mute) segment.audio_fallback="audio-disabled";
-    if (!demux.open(reader,mp4)) return cancelled ? DirectError::FetchCancelled : DirectError::DemuxOpen;
+    if (pes_video && (mp4 || !mute || audio_only)) return DirectError::SegmentContainer;
+    if (!demux.open(reader,mp4,pes_video)) return cancelled ? DirectError::FetchCancelled : DirectError::DemuxOpen;
     if (mp4) {
         segment.tracks=demux.format->nb_streams;
         if (!segment.tracks||segment.tracks>2) return DirectError::Mp4Track;
@@ -866,7 +1109,11 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
                 else if(!mp4_audio_config(par)) segment.audio_fallback="invalid-audio-config";
             }
         }
-        if(videos!=1||audios>1) return DirectError::Mp4Track;
+        if(audio_only) {
+            if(videos!=0 || audios!=1 || segment.tracks!=1) return DirectError::Mp4Track;
+            if(segment.audio_codec!=AV_CODEC_ID_AAC || segment.audio_fallback)
+                return DirectError::AudioCodec;
+        } else if(videos!=1||audios>1) return DirectError::Mp4Track;
     }
     const bool continuing = width != 0;
     segment.width = width;
@@ -913,6 +1160,8 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
         const AVStream& stream = *demux.format->streams[packet.stream_index];
         const bool video = stream.codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
         const bool is_audio = stream.codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+        if(audio_only && (video || (is_audio && stream.codecpar->codec_id!=AV_CODEC_ID_AAC)))
+            return DirectError::AudioCodec;
         if (!video && !is_audio) { av_packet_unref(&packet); continue; }
         if (video) {
             segment.video_codec = stream.codecpar->codec_id;
@@ -925,7 +1174,7 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
             if(audio_index>=0 && packet.stream_index!=audio_index) return DirectError::MultipleTracks;
             audio_index=packet.stream_index;
         }
-        if (mp4 && (av_packet_get_side_data(&packet,AV_PKT_DATA_ENCRYPTION_INFO,nullptr)||
+        if ((mp4 || audio_only) && (av_packet_get_side_data(&packet,AV_PKT_DATA_ENCRYPTION_INFO,nullptr)||
                     av_packet_get_side_data(&packet,AV_PKT_DATA_ENCRYPTION_INIT_INFO,nullptr))) return DirectError::EncryptedMedia;
         const bool new_config=mp4 && av_packet_get_side_data(&packet,AV_PKT_DATA_NEW_EXTRADATA,nullptr);
         const bool oversized=packet.size<=0||size_t(packet.size)>max_packet_bytes;
@@ -1196,6 +1445,36 @@ DirectError direct_demux_segment(const std::string& data,const std::string& init
     }
     if (cancelled) return DirectError::FetchCancelled;
     if (result != AVERROR_EOF) return DirectError::DemuxRead;
+    if(audio_only) {
+        if(mp4 && drain && decoded_stream && !segment.audio_fallback) {
+            segment.audio_fallback=audio.decode(*decoded_stream,nullptr,pcm_blocks);
+            if(!segment.audio_fallback)
+                for(auto& block:pcm_blocks)
+                    if(!save_pcm(block.data,block.time_ns)) return DirectError::StreamLimit;
+        }
+        if(segment.audio_fallback || audio_index<0 || !segment.audio_packets || segment.packets.empty()) {
+            fprintf(stderr,"[split-audio] stage=decode-error reason=%s packets=%u\n",
+                    segment.audio_fallback?segment.audio_fallback:"no-audio-pcm",segment.audio_packets);
+            return DirectError::AudioCodec;
+        }
+        segment.audio_frames=decoded_stream?audio.frames-frames_at_start:segment.audio_packets;
+        std::stable_sort(segment.packets.begin(),segment.packets.end(),[](const DirectAccessUnit& a,const DirectAccessUnit& b){return a.dts_ns<b.dts_ns;});
+        if(mp4) {
+            int64_t previous=INT64_MIN;
+            for(const auto& packet:segment.packets) {
+                if(packet.video || packet.data.empty() || packet.data.size()%4 ||
+                   packet.pts_ns< -second || packet.pts_ns>max_timestamp ||
+                   packet.dts_ns!=packet.pts_ns || packet.duration_ns<=0 ||
+                   packet.duration_ns>second || packet.pts_ns<=previous)
+                    return DirectError::AudioTimestamp;
+                previous=packet.pts_ns;
+            }
+            fprintf(stderr,"[split-fmp4] stage=audio-decoded codec=%s rate=%d channels=%d packets=%u\n",
+                    segment.audio_codec_name,segment.aac_sample_rate,segment.aac_channels,segment.audio_packets);
+        }
+        if(segment.packets.back().dts_ns-segment.packets.front().dts_ns>13*second) return DirectError::StreamLimit;
+        return DirectError::None;
+    }
     if (mp4 && video_index<0) return DirectError::Mp4Track;
     if (video_times && video_sample!=video_times->size()) return timestamp_error(true,"fmp4-sample-count");
     if (video_index < 0) return DirectError::MissingH264;

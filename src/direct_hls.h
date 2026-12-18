@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <map>
 #include "direct_video.h"
 #include "hls_relay.h"
 
@@ -21,14 +22,22 @@ struct DirectInitSegment { std::string url; HlsRange range; };
 
 struct DirectPlaylist {
     std::vector<std::string> variants;
+    // DEV FCUP probe: video URI -> selected external audio playlist URI.
+    std::map<std::string,std::string> separate_audio;
     std::string diagnostic_tag;
     std::vector<DirectSegment> segments;
     std::vector<DirectInitSegment> maps;
     int64_t duration_ns = 0;
 };
 
+// Only authenticated HTTPS child playlists can use the larger VOD budget.
+inline size_t direct_playlist_limit(const std::string& url, bool authenticated_child) {
+    return authenticated_child && url.compare(0,8,"https://")==0 ? 2*1024*1024 : 256*1024;
+}
+
 bool direct_mp4_init_is_av1(const std::string& init);
-DirectError direct_parse_playlist(const std::string& text, const std::string& base, DirectPlaylist& playlist);
+DirectError direct_parse_playlist(const std::string& text, const std::string& base, DirectPlaylist& playlist,
+                                 bool authenticated_child=false);
 
 struct DirectAccessUnit {
     std::vector<uint8_t> data;
@@ -81,6 +90,6 @@ struct DirectDemuxedSegment {
 
 DirectError direct_demux_segment(const std::string& data, const std::string& init, const std::atomic<bool>& cancelled,
                                 AudioDecoder& aac,HlsAudioDecoder& audio,int width,int height,
-                                bool mute,bool drain,bool continuing_init,DirectDemuxedSegment& segment);
+                                bool mute,bool drain,bool continuing_init,DirectDemuxedSegment& segment, bool audio_only=false, int64_t audio_anchor_ns=0, bool pes_video=false);
 // Install before starting playback threads. Unrelated FFmpeg logs retain the default callback.
 void direct_hls_log_setup();

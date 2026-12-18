@@ -84,6 +84,14 @@ def instrument_rtp(source, video, development=False):
         {name}->callbacks.mirror_video_running({cls}, {boolean});
     }}""", f'    uxair_rtp_video_state({cls}, {epoch}, 1, {value});')
     else:
+        # The worker takes ownership by clearing the pending pointer under
+        # run_mutex. A second sender update may beat that handoff.
+        source = replace(source, '    raop_rtp->coverart = coverart;',
+                         '    free(raop_rtp->coverart);\n    raop_rtp->coverart = coverart;')
+        for field, cap in (('metadata', 65536), ('coverart', 2097152)):
+            alloc = f'unsigned char *{field} = (unsigned char *) malloc(datalen);'
+            source = replace(source, alloc, f'if (!data || datalen > {cap}) return;\n    ' + alloc)
+            source = replace(source, f'    assert({field});', f'    if (!{field}) return;')
         source = replace(source,
             f'{name}->callbacks.audio_process({cls}, {name}->ntp, &audio_data);',
             f'uxair_rtp_packet({cls}, 0, audio_data.ct, audio_data.ntp_time_remote, audio_data.data, audio_data.data_len, {epoch});')

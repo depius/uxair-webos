@@ -289,6 +289,7 @@ int main(int argc,char **argv) {
             if(!save_usage_stats(state_dir+"/usage-v1",usage))fprintf(stderr,"[stats] could not save usage history\n");
             history_storage=usage_storage_bytes(state_dir+"/usage-v1");history_dirty=true;
         }
+        if(audio_only_playback) shell.release_now_playing();
         media.close();decoder.reset();hevc.reset();hevc_startup.reset();
         if(!preserve_receiver) {
 #ifdef UXAIR_DIRECT_BUILD

@@ -71,6 +71,14 @@ static bool live_media(DirectState state) {
     return state==DirectState::Loading || state==DirectState::Buffering ||
            state==DirectState::Playing || state==DirectState::Paused;
 }
+bool direct_mlhls_uri(const std::string& uri) {
+    const std::string prefix = "mlhls://localhost/";
+    if (uri.size() <= prefix.size() || uri.size() > 4096 ||
+        uri.compare(0, prefix.size(), prefix) != 0) return false;
+    for (unsigned char c : uri)
+        if (c <= 32 || c >= 127 || c == '\\' || c == '"' || c == '#') return false;
+    return true;
+}
 bool direct_uri_valid(const std::string& uri) {
     if(uri.size()>4096)return false;
     size_t begin=uri.compare(0,7,"http://")==0?7:uri.compare(0,8,"https://")==0?8:0;
@@ -300,7 +308,11 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
     const bool running=live_media(snapshot_.state) &&
         (native?snapshot_.state==DirectState::Playing:snapshot_.backend_running);
     if(method=="POST"&&target=="/action") {
-        if(command.encrypted && body.size()>16384){reply.status=413;return reply;}
+        if(command.encrypted && body.size()>16384 &&
+           (!pending_id_ || pending_done_ || token!=play_connection_ ||
+            pending_generation_!=generation_ || body.size()>524288)) {
+            reply.status=413;return reply;
+        }
         plist_t root=nullptr;
         if(type.find("binary-plist")!=std::string::npos)plist_from_bin(body.data(),uint32_t(body.size()),&root);
         else if(body.find("<!ENTITY")==std::string::npos)plist_from_xml(body.data(),uint32_t(body.size()),&root);
@@ -309,17 +321,61 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
         const auto kind=text(plist_dict_get_item(root,"type"));plist_t params=plist_dict_get_item(root,"params");
         if(!params||plist_get_node_type(params)!=PLIST_DICT){plist_free(root);return reply;}
         if(kind=="unhandledURLResponse") {
-            if(command.encrypted){reply.status=501;reply.reason="fcup-unavailable";plist_free(root);return reply;}
+            if(command.encrypted && (!encrypted_reverse_ || token!=play_connection_ ||
+                !pending_generation_ || pending_generation_!=generation_ ||
+                !direct_mlhls_uri(pending_url_))) {
+                reply.status=409;reply.reason="fcup-session-conflict";plist_free(root);return reply;
+            }
             uint64_t id=0,status=0;auto id_node=plist_dict_get_item(params,"FCUP_Response_RequestID"),status_node=plist_dict_get_item(params,"FCUP_Response_StatusCode"),data_node=plist_dict_get_item(params,"FCUP_Response_Data");
             if(id_node&&plist_get_node_type(id_node)==PLIST_UINT)plist_get_uint_val(id_node,&id);
             if(status_node&&plist_get_node_type(status_node)==PLIST_UINT)plist_get_uint_val(status_node,&status);
-            const auto url=text(plist_dict_get_item(params,"FCUP_Response_URL"));
-            if(!pending_id_||pending_done_||id!=pending_id_||url!=pending_url_){reply.status=409;plist_free(root);return reply;}
+            uint64_t url_size=0;
+            auto url_node=plist_dict_get_item(params,"FCUP_Response_URL");
+            const char* url=PLIST_IS_STRING(url_node)?plist_get_string_ptr(url_node,&url_size):nullptr;
+            if(!pending_id_||pending_done_||id!=pending_id_||!url||
+               url_size!=pending_url_.size()||memcmp(url,pending_url_.data(),size_t(url_size))) {
+                reply.status=409;reply.reason="fcup-request-conflict";plist_free(root);return reply;
+            }
             char *data=nullptr;uint64_t len=0;if(data_node&&plist_get_node_type(data_node)==PLIST_DATA)plist_get_data_val(data_node,&data,&len);
-            if(status==200&&data&&len<=262144&&len>=7&&std::string(data,7)=="#EXTM3U")pending_data_.assign(data,size_t(len));
-            pending_done_=true;free(data);event_cv_.notify_all();reply.status=status==200&&!pending_data_.empty()?200:422;
+            const bool integer_status =
+                status_node &&
+                plist_get_node_type(status_node)==PLIST_UINT;
+
+            const bool implicit_status =
+                command.encrypted &&
+                (!status_node || (integer_status && status==0));
+
+            const bool status_ok =
+                (integer_status && status==200) ||
+                implicit_status;
+
+            const bool manifest_ok =
+                data && len>=8 && len<=262144 &&
+                !memcmp(data,"#EXTM3U",7) &&
+                (data[7]=='\n' ||
+                 (len>=9 && data[7]=='\r' && data[8]=='\n')) &&
+                !memchr(data,0,size_t(len));
+
+            if(status_ok && manifest_ok)
+                pending_data_.assign(data,size_t(len));
+
+            pending_done_=true;
+            free(data);
+            event_cv_.notify_all();
+
+            reply.status=pending_data_.empty()?422:200;
+
+            fprintf(stderr,
+                "[fcup] response id=%llu http=%llu bytes=%llu "
+                "status-type=%s implicit=%d manifest=%d result=%d\n",
+                (unsigned long long)id,
+                (unsigned long long)status,
+                (unsigned long long)len,
+                !status_node?"absent":integer_status?"integer":"other",
+                int(implicit_status),int(manifest_ok),reply.status);
             plist_free(root);return reply;
         }
+        if(command.encrypted && body.size()>16384){reply.status=413;plist_free(root);return reply;}
         if(kind=="playlistRemove") {
             if(command.encrypted) {
                 const auto item=plist_dict_get_item(params,"item");
@@ -372,10 +428,11 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
             reply.reason="invalid-play-payload";
             return reply;
         }
-        if (command.encrypted && command.uri.compare(0,8,"mlhls://")==0) {
-            reply.status=415;reply.descriptor="mlhls";reply.reason="resource-bridge-required";return reply;
+        const bool virtual_manifest = command.encrypted && direct_mlhls_uri(command.uri);
+        if (virtual_manifest && !encrypted_reverse_) {
+            reply.status=409;reply.descriptor="mlhls";reply.reason="fcup-reverse-required";return reply;
         }
-        if (command.encrypted ? !public_media_uri(command.uri) : !direct_uri_valid(command.uri)) {
+        if (!virtual_manifest && (command.encrypted ? !public_media_uri(command.uri) : !direct_uri_valid(command.uri))) {
             reply.descriptor="invalid-url";reply.reason="media-url-policy";return reply;
         }
         const auto path=command.uri.substr(0,command.uri.find('?'));
@@ -383,7 +440,7 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
         if (command.encrypted && path.size()>=4 && path.compare(path.size()-4,4,".mp4")==0) {
             reply.status=415;reply.descriptor="progressive";reply.reason="unsupported-progressive-media";return reply;
         }
-        reply.descriptor=command.uri.compare(0,8,"https://")==0 ?
+        reply.descriptor=virtual_manifest ? "mlhls" : command.uri.compare(0,8,"https://")==0 ?
             (manifest?"https-hls":"https-url") : (manifest?"http-hls":"http-url");
         if(command.encrypted && play_connection_ && play_connection_!=token) {
             const auto free=std::find(retired_play_connections_.begin(),retired_play_connections_.end(),uintptr_t(0));
@@ -435,6 +492,9 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
         if(target.compare(0,12,"/rate?value=")!=0||!number(target.substr(12),rate)||(rate!=0&&rate!=1))return reply;
         command.kind=rate==0?DirectCommandKind::Pause:DirectCommandKind::Resume;
         command.origin=DirectOrigin::SenderRate;
+        fprintf(stderr,"[direct-rate] generation=%llu requested=%d state=%s reverse-attached=%d ready=%d\n",
+                (unsigned long long)generation_,int(rate),direct_state_name(snapshot_.state),
+                int(encrypted_reverse_!=0),int(snapshot_.ready_to_play));
     } else if(method=="POST"&&uxair_control_path(target.c_str(),"/scrub")) {
         if(command.encrypted&&!body.empty()) {
             plist_t root=uxair_control_plist(body.data(),body.size());
@@ -463,6 +523,8 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
             reply.type="text/x-apple-plist+xml";
             const bool live=live_media(snapshot_.state);
             const bool ready=live && (native?(running||snapshot_.state==DirectState::Paused):snapshot_.ready_to_play);
+            const bool paused_buffer_ready=command.encrypted && !native && ready &&
+                snapshot_.state==DirectState::Paused && snapshot_.loaded_end>snapshot_.position;
             const auto range=[&](const char* name,double start,double end) {
                 out<<"<key>"<<name<<"</key><array>";
                 if (end>start) out<<"<dict><key>start</key><real>"<<start<<"</real><key>duration</key><real>"
@@ -474,7 +536,7 @@ DirectReply DirectSession::request(const std::string& owner,const std::string& m
                <<"</real><key>readyToPlay</key><"<<(ready?"true":"false")
                <<"/><key>playbackBufferEmpty</key><"<<((live&&(!ready||snapshot_.state==DirectState::Buffering))?"true":"false")
                <<"/><key>playbackBufferFull</key><false/><key>playbackLikelyToKeepUp</key><"
-               <<(running&&(native||snapshot_.loaded_end>snapshot_.position)?"true":"false")<<"/>";
+               <<((paused_buffer_ready || (running&&(native||snapshot_.loaded_end>snapshot_.position)))?"true":"false")<<"/>";
             range("loadedTimeRanges",snapshot_.loaded_start,ready?snapshot_.loaded_end:0);
             range("seekableTimeRanges",0,live&&(command.encrypted?snapshot_.seekable:snapshot_.duration>0)?snapshot_.duration:0);
             out<<"</dict></plist>";
@@ -714,6 +776,7 @@ void DirectSession::connection_lost(uintptr_t token,bool reverse_failure) {
         reverse_failed_|=reverse_failure; // Cumulative terminal diagnostic.
         last_reverse_close_failed_=reverse_failure;
         encrypted_reverse_=0;
+        pending_data_.clear();pending_done_=true;event_cv_.notify_all();
         events_.clear();
         if(!play_connection_ && snapshot_.state!=DirectState::Loading &&
            snapshot_.state!=DirectState::Playing && snapshot_.state!=DirectState::Paused &&
@@ -743,17 +806,32 @@ void DirectSession::connection_lost(uintptr_t token,bool reverse_failure) {
     }
     stop_locked(DirectOrigin::SenderDisconnect);
 }
-std::string DirectSession::sender_manifest(const std::string& url){
-    std::unique_lock<std::mutex> l(mutex_);if(!reverse_running_||pending_id_||!direct_uri_valid(url)||events_.size()>=16)return {};
+std::string DirectSession::sender_manifest(const std::string& url,uint64_t generation){
+    std::unique_lock<std::mutex> l(mutex_);
+    const bool encrypted=direct_mlhls_uri(url);
+    if(pending_id_||events_.size()>=16) return {};
+    if(encrypted) {
+        if(!encrypted_reverse_||!play_connection_||controller_.empty()||
+           !generation||generation!=generation_||stop_queued_||!live_media(snapshot_.state)) return {};
+    } else if(!reverse_running_||!direct_uri_valid(url)) return {};
     if(++request_id_==0)++request_id_;
     pending_id_=request_id_;pending_url_=url;pending_done_=false;pending_data_.clear();
+    pending_generation_=encrypted?generation:0;
+    fprintf(stderr,"[fcup] request id=%u generation=%llu encrypted-control=%d\n",
+            pending_id_,(unsigned long long)generation_,int(encrypted));
     plist_t root=plist_new_dict(),request=plist_new_dict(),headers=plist_new_dict();
     plist_dict_set_item(root,"sessionID",plist_new_uint(1));plist_dict_set_item(root,"type",plist_new_string("unhandledURLRequest"));
     plist_dict_set_item(request,"FCUP_Response_RequestID",plist_new_uint(pending_id_));plist_dict_set_item(request,"FCUP_Response_URL",plist_new_string(url.c_str()));
     plist_dict_set_item(request,"FCUP_Response_ClientInfo",plist_new_uint(1));plist_dict_set_item(request,"FCUP_Response_ClientRef",plist_new_uint(40030004));
     plist_dict_set_item(request,"sessionID",plist_new_uint(1));plist_dict_set_item(headers,"X-Playback-Session-Id",plist_new_string(owner_.c_str()));plist_dict_set_item(request,"FCUP_Response_Headers",headers);plist_dict_set_item(root,"request",request);
     char *xml=nullptr;uint32_t len=0;plist_to_xml(root,&xml,&len);plist_free(root);if(xml){events_.push_back({std::string(xml,len),generation_});free(xml);}event_cv_.notify_all();
-    event_cv_.wait_for(l,std::chrono::seconds(3),[&]{return pending_done_||!reverse_running_;});const auto result=pending_data_;pending_data_.clear();pending_id_=0;pending_url_.clear();return result;
+    event_cv_.wait_for(l,std::chrono::seconds(encrypted?8:3),[&]{
+        return pending_done_ || (encrypted ? (!encrypted_reverse_||generation!=generation_||stop_queued_) : !reverse_running_);
+    });
+    const bool valid=pending_done_&&(!encrypted||(encrypted_reverse_&&generation==generation_&&!stop_queued_));
+    const auto result=valid?pending_data_:std::string();
+    fprintf(stderr,"[fcup] complete id=%u bytes=%zu result=%s\n",pending_id_,result.size(),result.empty()?"empty":"manifest");
+    pending_data_.clear();pending_id_=0;pending_generation_=0;pending_url_.clear();return result;
 }
 void DirectSession::reset(bool keep_reverse){if(!keep_reverse)close_reverse();std::lock_guard<std::mutex> l(mutex_);terminal_locked(snapshot_,stop_queued_?pending_stop_origin_:DirectOrigin::Local);backend_outcome_locked(BackendOutcome::Cancelled);commands_.clear();if(!keep_reverse){owner_.clear();controller_.clear();events_.clear();reverse_token_=encrypted_reverse_=0;retired_play_connections_={};}play_connection_=0;handoff_until_ms_=0;stop_queued_=false;media_uuid_.clear();++generation_;snapshot_=DirectSnapshot();pending_done_=true;event_cv_.notify_all();}
 

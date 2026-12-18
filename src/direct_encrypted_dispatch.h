@@ -196,6 +196,21 @@ static int uxair_reverse_ack_rejected(const raop_conn_t *conn, const char *reaso
     return -4;
 }
 
+static bool uxair_cinebeam_event_record(const unsigned char *data, size_t n) {
+    return n==163 && !memcmp(data,"EVENT",5) &&
+        (data[5]=='/' || data[5]==' ');
+}
+
+static bool uxair_cinebeam_event_budget(uxair_crypto_t *crypto, uint64_t now) {
+    if (!crypto->reverse_event_window_ms || now-crypto->reverse_event_window_ms>=10000) {
+        crypto->reverse_event_window_ms=now;
+        crypto->reverse_event_records=0;
+    }
+    if (crypto->reverse_event_records>=4) return false;
+    ++crypto->reverse_event_records;
+    return true;
+}
+
 static int uxair_encrypted_http(void *opaque, const unsigned char *data, size_t n) {
     uxair_encrypted_dispatch_t *dispatch = opaque;
     raop_conn_t *conn = dispatch->conn;
@@ -215,9 +230,32 @@ static int uxair_encrypted_http(void *opaque, const unsigned char *data, size_t 
         size_t chunk = limit - crypto->http_bytes;
         if (chunk > n) chunk = n;
         http_request_add_data(request, (const char *)data, (int)chunk);
-        if (http_request_has_error(request))
+        if (http_request_has_error(request)) {
+            const char *shape=uxair_reverse_prefix_shape(data,chunk,crypto->http_bytes);
+            const char *parse_error=http_request_get_error_name(request);
+            if (crypto->reverse && !crypto->http_bytes && chunk==n &&
+                uxair_cinebeam_event_record(data,n) && parse_error &&
+                !strcmp(parse_error,"HPE_INVALID_CONSTANT") && !strcmp(shape,"unclassified") &&
+                uxair_cinebeam_event_budget(crypto,uxair_crypto_now_ms())) {
+                fprintf(stderr,"[reverse-event] action=ignore-advisory bytes=%zu outstanding=%d budget=%u\n",
+                        n,crypto->reverse_ack_ms!=0,crypto->reverse_event_records);
+                http_request_destroy(crypto->request);
+                crypto->request=NULL;
+                crypto->http_bytes=0;
+                crypto->http_deadline_ms=0;
+                return 0;
+            }
+            if(crypto->reverse)
+                fprintf(stderr,"[reverse-diagnostic] record-bytes=%zu chunk=%zu outstanding=%d shape=%s\n",
+                        n,chunk,crypto->reverse_ack_ms!=0,uxair_reverse_prefix_shape(data,chunk,crypto->http_bytes));
+            if (!crypto->reverse)
+                fprintf(stderr,
+                    "[fcup-http] parser=%s bytes=%zu chunk=%zu limit=%zu\n",
+                    http_request_get_error_name(request),
+                    crypto->http_bytes,chunk,limit);
             return crypto->reverse ? uxair_reverse_ack_rejected(conn,uxair_reply_rejection(request),
                     uxair_reverse_prefix_shape(data,chunk,crypto->http_bytes)) : -4;
+        }
         if (!http_request_is_complete(request)) {
             crypto->http_bytes += chunk;
             if (crypto->http_bytes < limit) return 0;
@@ -269,7 +307,8 @@ static int uxair_encrypted_http(void *opaque, const unsigned char *data, size_t 
             else ++stats->reverse_failures;
             fprintf(stderr,"[reverse-channel] conn=%u upgrade_status=%d sent=%d\n",conn->wire_id,status,!result);
         }
-        if (first || crypto->sent <= 8 || admission)
+        if (first || crypto->sent <= 8 || admission ||
+            uxair_control_path(http_request_get_url(request),"/rate"))
             fprintf(stderr, "[video-control] conn=%u method=%s path=%s authenticated=1 first=%d route=%s status=%d sent=%d\n",
                     conn->wire_id, uxair_wire_method(http_request_get_method(request)),
                     uxair_wire_path(http_request_get_url(request)), first, route, status, !result);

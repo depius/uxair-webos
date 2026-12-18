@@ -17,7 +17,7 @@ public:
     bool open(const DirectCommand& play, int64_t now, DirectSession* session);
     bool control(const DirectCommand& command, int64_t now);
     DirectSnapshot tick(int64_t now);
-    bool close();
+    bool close(bool preserve_fcup=false);
 
 private:
     // One segment being fed and one being prepared. The worker waits before
@@ -45,6 +45,7 @@ private:
     int64_t buffered_until() const;
 
     HlsRelay network_;
+    std::map<std::string,std::string> fcup_manifests_;
     DirectSession* session_ = nullptr;
     Media media_;
     DirectCommand play_;
@@ -78,6 +79,8 @@ private:
     std::atomic<unsigned> segments_prepared_{0}, video_demuxed_{0}, audio_demuxed_{0};
     int64_t opened_at_ = 0, preroll_at_ = 0, clock_at_ = 0, clock_ns_ = 0, position_ns_ = 0;
     int64_t opened_interval_start_ns_ = 0, opened_interval_end_ns_ = 0;
+    int64_t exact_target_ns_=0;
+    bool exact_fallback_=false;
     int64_t seek_due_ = 0, seek_deadline_ = 0;
     double seek_position_ = 0;
     int64_t last_feed_at_ = 0, running_since_ = 0, eos_at_ = 0, next_progress_ns_ = 0;

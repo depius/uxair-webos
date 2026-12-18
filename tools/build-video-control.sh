@@ -37,7 +37,7 @@ elif [[ "$mode" == host ]]; then
 else
     sdk="$PWD/.cache/arm-webos-linux-gnueabi_sdk-buildroot"
     GOARCH=arm CC="$sdk/bin/arm-webos-linux-gnueabi-gcc" \
-        CGO_LDFLAGS='-Wl,--hash-style=both -Wl,-soname,libuxair-video-control.so' \
+        CGO_CFLAGS="--sysroot=$sdk/arm-webos-linux-gnueabi/sysroot -O2 -fPIC" CGO_CPPFLAGS="--sysroot=$sdk/arm-webos-linux-gnueabi/sysroot" CGO_LDFLAGS="--sysroot=$sdk/arm-webos-linux-gnueabi/sysroot -Wl,--hash-style=both -Wl,-soname,libuxair-video-control.so" \
         python3 "$module/check.py" "${refs[@]}" --shared-output build/libuxair-video-control.so \
             --reference-archive "$cache/upstream-video-control-source.tar"
 fi

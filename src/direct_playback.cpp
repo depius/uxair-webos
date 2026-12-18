@@ -22,7 +22,7 @@ bool DirectPlayback::open(const DirectCommand& play, int64_t now, DirectSession&
     native_proved_ = pause_requested_ = pending_seek_ = false;
     pause_requested_=play.start_paused;
     opened_at_ = now;
-    strategy_ = direct_strategy();
+    strategy_ = direct_mlhls_uri(play.uri)?DirectStrategy::Bufferstream:direct_strategy();
     std::fprintf(stderr, "[direct-player] accepted-session strategy=%s\n",
                  strategy_ == DirectStrategy::Auto ? "auto" :
                  strategy_ == DirectStrategy::NativeUri ? "native" : "bufferstream");

@@ -30,6 +30,8 @@ public:
 #ifdef UXAIR_DIRECT_BUILD
     void guard_direct_callbacks(std::string (*describe_load)(const char*)) { direct_load_shape_ = describe_load; }
     bool direct_released() const { return direct_released_; }
+    void direct_decode_target(int64_t ns) { direct_decode_target_ns_=ns; }
+    int64_t direct_frame_pts() const { return direct_frame_pts_ns_.load(); }
     bool direct_set_paused(bool paused);
     void direct_hold_start(bool hold) { direct_start_held_ = hold; }
     bool direct_backend_paused() const { return direct_backend_paused_; }
@@ -64,6 +66,8 @@ private:
     std::string (*direct_load_shape_)(const char*) = nullptr;
     bool direct_load_uncertain_ = false, direct_released_ = true, direct_start_held_ = false;
     std::atomic<bool> direct_backend_paused_{false};
+    int64_t direct_decode_target_ns_=0;
+    std::atomic<int64_t> direct_frame_pts_ns_{-1};
     uintptr_t callback_generation_ = 0;
 #endif
     bool loaded_ = false, sink_attached_ = false, play_requested_ = false, acb_playing_ = false;

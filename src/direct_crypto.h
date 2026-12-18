@@ -6,7 +6,7 @@
 
 enum {
     UX_CRYPTO_SAP_M3 = 1, UX_CRYPTO_SAP_COMPLETE, UX_CRYPTO_ACK, UX_CRYPTO_ENCRYPTED,
-    UX_CRYPTO_RECORD_MAX = 262144, UX_CRYPTO_OVERHEAD = 20, UX_CRYPTO_HTTP_MAX = 24576
+    UX_CRYPTO_RECORD_MAX = 262144, UX_CRYPTO_OVERHEAD = 20, UX_CRYPTO_HTTP_MAX = 524288 + 8192
 };
 
 typedef struct {
@@ -22,6 +22,8 @@ typedef struct {
     uint64_t deadline_ms, record_deadline_ms, http_deadline_ms, reverse_ack_ms;
     uint64_t reverse_generation;
     unsigned reverse_sequence, reverse_extra_acks;
+    uint64_t reverse_event_window_ms;
+    unsigned reverse_event_records;
 } uxair_crypto_t;
 
 int uxair_crypto_begin(uxair_crypto_t *state);

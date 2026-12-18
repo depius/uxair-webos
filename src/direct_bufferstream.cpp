@@ -88,7 +88,10 @@ bool DirectBufferstream::open(const DirectCommand& play, int64_t now, DirectSess
     const auto prior_pause = pause_origin_;
     const auto known_duration=play.origin==DirectOrigin::SenderSeek && play.generation==play_.generation &&
         play.uri==play_.uri ? duration_ns_.load() : 0;
-    const bool released = close();
+    const bool preserve_fcup=play.origin==DirectOrigin::SenderSeek &&
+        play.generation==play_.generation && play.uri==play_.uri &&
+        session && session==session_ && play.encrypted && direct_mlhls_uri(play.uri);
+    const bool released = close(preserve_fcup);
     status_ = DirectSnapshot();
     status_.backend = DirectBackend::Bufferstream;
     status_.state = DirectState::Loading;
@@ -99,11 +102,28 @@ bool DirectBufferstream::open(const DirectCommand& play, int64_t now, DirectSess
     if (!network_.begin(!play.encrypted)) return fail(DirectError::RelayStart);
     network_.set_request_origin(play.uri,play.generation);
     session_ = session;
-    if (session && !play.encrypted && fcup_enabled()) {
+    if (session && play.encrypted && direct_mlhls_uri(play.uri)) {
+        const auto generation=play.generation;
+        network_.sender_manifest = [this,session,generation](const std::string& url) {
+            if(!direct_mlhls_uri(url)) return std::string();
+            const auto prior=fcup_manifests_.find(url);
+            if(prior!=fcup_manifests_.end()) {
+                fprintf(stderr,"[fcup-cache] hit generation=%llu bytes=%zu\n",(unsigned long long)generation,prior->second.size());
+                return prior->second;
+            }
+            auto manifest=session->sender_manifest(url,generation);
+            size_t total=manifest.size();
+            for(const auto& item:fcup_manifests_) total+=item.second.size();
+            if(!manifest.empty() && fcup_manifests_.size()<32 && total<=2*1024*1024)
+                fcup_manifests_.emplace(url,manifest);
+            return manifest;
+        };
+    } else if (session && !play.encrypted && fcup_enabled()) {
         network_.sender_manifest = [session](const std::string& url) { return session->sender_manifest(url); };
     }
     if (play.generation != play_.generation || play.origin != DirectOrigin::SenderSeek)
         replacement_reported_ = false;
+    if (play.generation!=play_.generation) exact_fallback_=false;
     play_ = play;
     ++decoder_generation_;
     paused_ = play.start_paused;
@@ -133,6 +153,7 @@ bool DirectBufferstream::open(const DirectCommand& play, int64_t now, DirectSess
 void DirectBufferstream::download(DirectCommand play) {
     try {
         std::vector<std::string> variants, attempted_media;
+        std::map<std::string,std::string> split_audio;
         DirectError last_variant_error=DirectError::PlaylistVariant;
         for (size_t attempt=0; !attempt || attempt<variants.size(); ++attempt) {
             DirectPlaylist playlist;
@@ -154,7 +175,9 @@ void DirectBufferstream::download(DirectCommand play) {
             };
             for (unsigned level = 0; ; ++level) {
                 download_stage_ = DirectStage::ManifestFetch;
-                const auto manifest = network_.fetch(play.uri,256*1024,true,{},attempt?"alternate-media":level?"variant-media":"entry");
+                const bool child = play.encrypted && (level || attempt);
+                const auto manifest = network_.fetch(play.uri,direct_playlist_limit(play.uri,child),
+                                                     true,{},attempt?"alternate-media":level?"variant-media":"entry");
                 if (cancelled_) return;
                 download_http_=manifest.http_status;
                 if (manifest.status != 200) {
@@ -163,12 +186,12 @@ void DirectBufferstream::download(DirectCommand play) {
                     download_error_=error; return;
                 }
                 download_stage_ = DirectStage::PlaylistParse;
-                const auto parsed = direct_parse_playlist(manifest.data, manifest.url, playlist);
+                const auto parsed = direct_parse_playlist(manifest.data, manifest.url, playlist, child);
                 const char* type = !playlist.variants.empty() || parsed == DirectError::PlaylistVariant ||
                     (level==0 && parsed==DirectError::VideoCodec) ? "master" :
                     !playlist.segments.empty() ? "media" : "unknown";
-                std::fprintf(stderr, "[direct-hls] stage=playlist-parse depth=%u playlist=%s segments=%zu reason=%s tag=%s\n",
-                             level, type, playlist.segments.size(), direct_error_name(parsed),
+                std::fprintf(stderr, "[direct-hls] stage=playlist-parse depth=%u bytes=%zu playlist=%s segments=%zu reason=%s tag=%s\n",
+                             level, manifest.data.size(), type, playlist.segments.size(), direct_error_name(parsed),
                              playlist.diagnostic_tag.empty() ? "none" : playlist.diagnostic_tag.c_str());
                 if (parsed != DirectError::None) { download_error_ = parsed; return; }
                 if (playlist.variants.empty()) {
@@ -183,10 +206,57 @@ void DirectBufferstream::download(DirectCommand play) {
                     break;
                 }
                 if (level == 1 || attempt) { download_error_ = DirectError::PlaylistNested; return; }
+                split_audio=std::move(playlist.separate_audio);
                 variants=std::move(playlist.variants);
                 play.uri=variants.front();
             }
             if(try_alternate) continue;
+            const auto external=split_audio.find(play.uri);
+            const bool split=external!=split_audio.end();
+            DirectPlaylist audio_playlist;
+            bool split_mp4=false;
+            if(split) {
+                const auto audio_manifest=network_.fetch(external->second,
+                    direct_playlist_limit(external->second,play.encrypted),true,{},"split-audio");
+                if(cancelled_) return;
+                if(audio_manifest.status!=200) {
+                    download_error_=fetch_error(audio_manifest);
+                    fprintf(stderr,"[split-audio] stage=manifest-fetch status=%d\n",audio_manifest.status);
+                    return;
+                }
+                const auto audio_result=direct_parse_playlist(audio_manifest.data,audio_manifest.url,audio_playlist,play.encrypted);
+                fprintf(stderr,"[split-audio] stage=playlist-parse reason=%s segments=%zu maps=%zu duration-ms=%lld first-ms=%lld\n",
+                        direct_error_name(audio_result),audio_playlist.segments.size(),audio_playlist.maps.size(),
+                        (long long)(audio_playlist.duration_ns/1000000),
+                        (long long)(audio_playlist.segments.empty()?0:audio_playlist.segments.front().duration_ns/1000000));
+                fprintf(stderr,"[split-video] segments=%zu maps=%zu duration-ms=%lld first-ms=%lld\n",
+                        playlist.segments.size(),playlist.maps.size(),(long long)(playlist.duration_ns/1000000),
+                        (long long)(playlist.segments.empty()?0:playlist.segments.front().duration_ns/1000000));
+                // No key fetching or encrypted-media fallback. Abort on any
+                // invalid, encrypted or nested external audio playlist.
+                if(audio_result!=DirectError::None || !audio_playlist.variants.empty() || audio_playlist.segments.empty()) {
+                    download_error_=audio_result==DirectError::None?DirectError::SeparateAudio:audio_result;
+                    return;
+                }
+                split_mp4=audio_playlist.maps.size()==1 && playlist.maps.size()==1;
+                const bool split_ts=audio_playlist.maps.empty() && playlist.maps.empty();
+                bool aligned=audio_playlist.segments.size()==playlist.segments.size() && (split_mp4||split_ts);
+                if(aligned) for(size_t i=0;i<playlist.segments.size();++i) {
+                    const auto& v=playlist.segments[i]; const auto& a=audio_playlist.segments[i];
+                    if(v.period||a.period||
+                       (split_mp4?(v.init!=1||a.init!=1):(v.init||a.init||v.range.length||a.range.length))||
+                       std::abs(v.start_ns-a.start_ns)>20000000 || std::abs(v.duration_ns-a.duration_ns)>20000000) {
+                        fprintf(stderr,"[split-fmp4] stage=alignment index=%zu v-init=%u a-init=%u v-period=%u a-period=%u delta-start-ns=%lld delta-duration-ns=%lld\n",
+                            i,v.init,a.init,v.period,a.period,(long long)(v.start_ns-a.start_ns),(long long)(v.duration_ns-a.duration_ns));
+                        aligned=false;break;
+                    }
+                }
+                if(!aligned) {
+                    fprintf(stderr,"[split-audio] stage=alignment reason=unsupported-layout\n");
+                    download_error_=DirectError::SeparateAudio;return;
+                }
+                fprintf(stderr,"[split-audio] stage=probe-complete mode=%s\n",split_mp4?"paired-fmp4":"paired-ts");
+            }
             fprintf(stderr,"[direct-session] stage=playlist-ready generation=%llu segments=%zu\n",
                     (unsigned long long)play.generation,playlist.segments.size());
             double requested=play.position_seconds?play.position*second:play.position*playlist.duration_ns;
@@ -203,6 +273,7 @@ void DirectBufferstream::download(DirectCommand play) {
             AudioDecoder aac;
             HlsAudioDecoder audio;
             bool mute=false;
+            int64_t split_last_pts=INT64_MIN,split_last_end=INT64_MIN;
             int64_t origin = 0, previous_dts = 0, previous_pts = 0, previous_audio_pts = 0;
             int64_t previous_decode_end = 0, previous_mp4_end = 0, previous_mp4_offset = 0;
             DirectAccessUnit previous_video;
@@ -210,7 +281,7 @@ void DirectBufferstream::download(DirectCommand play) {
             unsigned prepared = 0;
             int width = 0, height = 0, audio_rate = 0, audio_channels = 0, audio_codec=-1;
             unsigned loaded_map=0, loaded_period=0;
-            std::string init;
+            std::string init, split_audio_init;
             for (; segment != playlist.segments.end(); ++segment) {
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
@@ -257,12 +328,23 @@ void DirectBufferstream::download(DirectCommand play) {
                     width=height=audio_rate=audio_channels=0;
                 }
                 download_stage_ = DirectStage::SegmentFetch;
-                const auto response = network_.fetch(segment->url, 8 * 1024 * 1024,false,segment->range);
+                auto response = network_.fetch(segment->url, 8 * 1024 * 1024,false,segment->range);
+                if((split_mp4 || (play.encrypted && !prepared && !split && response.http_status==0)) &&
+                   !cancelled_ && !response.cancelled &&
+                   response.status==504 && !response.limit_exceeded && !response.range_rejected &&
+                   (response.http_status==0 || response.http_status==200 || response.http_status==206)) {
+                    fprintf(stderr,"[split-fmp4] stage=video-fetch-retry index=%zu reason=timeout attempt=2\n",
+                            size_t(segment-playlist.segments.begin()));
+                    response=network_.fetch(segment->url,8*1024*1024,false,segment->range);
+                }
                 if (cancelled_) return;
                 download_http_=response.http_status;
                 if (response.status != 200) {
                     const auto error=fetch_error(response);
                     if(!prepared && retry_missing(response,error)) break;
+                    if(!prepared && play.encrypted && !split && attempt<2 &&
+                       error==DirectError::FetchTimeout && !response.http_status &&
+                       retry_variant(error,"segment-timeout")) break;
                     download_error_=error; return;
                 }
                 download_stage_ = DirectStage::SegmentDemux;
@@ -273,8 +355,104 @@ void DirectBufferstream::download(DirectCommand play) {
                 const bool continuing_init=segment!=playlist.segments.begin() &&
                     (segment-1)->period==segment->period && (segment-1)->init==segment->init;
                 auto result=direct_demux_segment(response.data,init,cancelled_,aac,audio,width,height,
-                                                 mute,drain,continuing_init,job->segment);
+                                                 mute||split,drain,continuing_init,job->segment);
                 if (cancelled_) return;
+                if(split && !split_mp4 && result==DirectError::VideoTimestamp &&
+                   !strcmp(job->segment.timestamp_problem,"missing-pts") && !cancelled_) {
+                    result=direct_demux_segment(response.data,init,cancelled_,aac,audio,width,height,
+                                                true,drain,continuing_init,job->segment,false,0,true);
+                    if(prepared<2) fprintf(stderr,"[cinebeam-ts] PES retry result=%s packets=%u problem=%s\n",
+                        direct_error_name(result),job->segment.video_packets,job->segment.timestamp_problem);
+                }
+                if(split && !mute && result==DirectError::None) {
+                    const size_t index=size_t(segment-playlist.segments.begin());
+                    const auto& a=audio_playlist.segments[index];
+                    if(split_mp4 && split_audio_init.empty()) {
+                        download_stage_=DirectStage::InitSegment;
+                        const auto& map=audio_playlist.maps[a.init-1];
+                        auto audio_init_response=network_.fetch(map.url,1024*1024,false,map.range,"split-audio-init");
+                        if(cancelled_) return;
+                        download_http_=audio_init_response.http_status;
+                        if(audio_init_response.status!=200 || audio_init_response.data.empty()) {
+                            download_error_=audio_init_response.status!=200?fetch_error(audio_init_response):DirectError::PlaylistInitSegment;
+                            return;
+                        }
+                        split_audio_init.swap(audio_init_response.data);
+                        fprintf(stderr,"[split-fmp4] stage=audio-init bytes=%zu range=%d\n",split_audio_init.size(),int(map.range.length!=0));
+                    }
+                    download_stage_=DirectStage::SegmentFetch;
+                    auto audio_response=network_.fetch(a.url,8*1024*1024,false,a.range,"split-audio-segment");
+                    // A completed HTTP response is not a completed transfer.
+                    // Retry a transient timeout once, never use partial data.
+                    if(split_mp4 && !cancelled_ && !audio_response.cancelled &&
+                       audio_response.status==504 && !audio_response.limit_exceeded &&
+                       !audio_response.range_rejected &&
+                       (audio_response.http_status==0 || audio_response.http_status==200 ||
+                        audio_response.http_status==206)) {
+                        fprintf(stderr,"[split-fmp4] stage=audio-fetch-retry index=%zu reason=timeout attempt=2\n",index);
+                        audio_response=network_.fetch(a.url,8*1024*1024,false,a.range,"split-audio-segment");
+                    }
+                    if(cancelled_) return;
+                    if(audio_response.status!=200) {
+                        download_http_=audio_response.http_status;
+                        download_error_=fetch_error(audio_response);return;
+                    }
+                    download_stage_=DirectStage::SegmentDemux;
+                    DirectDemuxedSegment pcm;
+                    int64_t anchor=job->segment.first_video_pts_ns;
+                    for(const auto& packet:job->segment.packets)
+                        if(packet.video) anchor=std::min(anchor,packet.pts_ns);
+                    const bool audio_continuing=split_mp4 && index>0;
+                    const auto audio_result=direct_demux_segment(audio_response.data,split_audio_init,cancelled_,
+                        aac,audio,0,0,false,drain,audio_continuing,pcm,true,anchor);
+                    if(cancelled_) return;
+                    if(audio_result!=DirectError::None || pcm.packets.empty()) {
+                        fprintf(stderr,"[split-audio] stage=segment-demux index=%zu reason=%s container=%s bytes=%zu codec=%s\n",
+                            index,direct_error_name(audio_result),pcm.container,audio_response.data.size(),pcm.audio_codec_name);
+                        // Only before the decoder starts, recover from unsupported
+                        // clear audio. Never ignore encryption or fetch errors.
+                        if(!prepared && (audio_result==DirectError::SegmentContainer || audio_result==DirectError::AudioCodec)) {
+                            mute=true;aac.reset();audio.reset();
+                            fprintf(stderr,"[split-audio] stage=fallback mode=video-only reason=%s\n",direct_error_name(audio_result));
+                        } else {
+                            download_error_=audio_result==DirectError::None?DirectError::AudioCodec:audio_result;return;
+                        }
+                    }
+                    if(!mute) {
+                    auto& v=job->segment;
+                    const auto skew=pcm.packets.front().pts_ns-v.first_video_pts_ns;
+                    const auto end_skew=pcm.packets.back().pts_ns+pcm.packets.back().duration_ns-v.video_decode_end_ns;
+                    if(prepared<3 || std::abs(skew)>500000000 || std::abs(end_skew)>500000000)
+                        fprintf(stderr,"[split-audio] stage=pair index=%zu codec=%s packets=%u first-skew-ns=%lld end-skew-ns=%lld\n",
+                            index,pcm.audio_codec_name,pcm.audio_packets,(long long)skew,(long long)end_skew);
+                    if(std::abs(skew)>500000000 || std::abs(end_skew)>500000000) {
+                        download_error_=DirectError::AudioTimestamp;return;
+                    }
+                    if(v.bytes>8*1024*1024 || pcm.bytes>8*1024*1024-v.bytes) {
+                        download_error_=DirectError::StreamLimit;return;
+                    }
+                    v.audio_codec=pcm.audio_codec;v.audio_codec_name=pcm.audio_codec_name;
+                    v.aac_sample_rate=pcm.aac_sample_rate;v.aac_channels=pcm.aac_channels;
+                    v.audio_input_packets=pcm.audio_input_packets;v.audio_decoded_packets=pcm.audio_decoded_packets;
+                    v.audio_frames=pcm.audio_frames;v.aac_without_pcm=pcm.aac_without_pcm;v.audio_fallback=nullptr;
+                    for(auto& packet:pcm.packets) {
+                        if(packet.pts_ns<=split_last_pts) {
+                            if(split_last_pts-packet.pts_ns>100000000) {download_error_=DirectError::AudioTimestamp;return;}
+                            continue;
+                        }
+                        if(split_last_end!=INT64_MIN && std::abs(packet.pts_ns-split_last_end)>250000000) {
+                            fprintf(stderr,"[split-audio] stage=timeline reason=pcm-gap gap-ns=%lld\n",(long long)(packet.pts_ns-split_last_end));
+                            download_error_=DirectError::AudioTimestamp;return;
+                        }
+                        split_last_pts=packet.pts_ns;split_last_end=packet.pts_ns+packet.duration_ns;
+                        if(!v.audio_packets++) v.first_pcm_bytes=packet.data.size();
+                        v.bytes+=packet.data.size();v.packets.push_back(std::move(packet));
+                    }
+                    if(!v.audio_packets) {download_error_=DirectError::AudioTimestamp;return;}
+                    std::stable_sort(v.packets.begin(),v.packets.end(),[](const DirectAccessUnit& a,const DirectAccessUnit& b){return a.dts_ns<b.dts_ns;});
+                    if(prepared<3) fprintf(stderr,"[split-audio] stage=merged index=%zu packets=%u pcm-rate=44100\n",index,v.audio_packets);
+                    }
+                }
                 const auto& detected=job->segment;
                 const char* audio_failure=detected.audio_fallback;
                 if(!audio_failure&&width&&audio_codec>=0 &&
@@ -287,6 +465,9 @@ void DirectBufferstream::download(DirectCommand play) {
                    (!strcmp(audio_failure,"unsupported-audio-codec")||!strcmp(audio_failure,"unsupported-audio-container")||
                     !strcmp(audio_failure,"invalid-audio-config")) && retry_variant(DirectError::AudioCodec,detected.audio_codec_name))
                     break;
+                if(split && !mute && result==DirectError::None && audio_failure) {
+                    download_error_=DirectError::AudioCodec;return;
+                }
                 if(result==DirectError::None && audio_failure && !mute && !ends_without_audio) {
                     mute=true;
                     const auto* source_codec=detected.audio_codec_name;
@@ -541,11 +722,32 @@ void DirectBufferstream::progress_log(const char* stage, const char* reason, int
             video.accepted&&audio.accepted?(long long)(video.last_pts-audio.last_pts)/1000000:-1LL,retained_bytes);
 }
 
+// Kinopoisk also serves muxed AVC/TS. On CineBeam it needs the same
+// PCM headroom and fresh decoder after pause as the HEVC/fMP4 path.
+static bool cinebeam_https_pcm(const std::string& uri, const char* codec,
+                               const char* container, int width, int height) {
+    return uri.compare(0,8,"https://")==0 && width>0 && width<=1920 &&
+           height>0 && height<=1080 && codec && container &&
+           ((!strcmp(codec,"hevc") && !strcmp(container,"fmp4")) ||
+            (!strcmp(codec,"h264") && !strcmp(container,"mpegts")));
+}
+
 void DirectBufferstream::feed_packets(int64_t now) {
     const bool preroll = !presented_;
     if (preroll && now < preroll_at_) return;
-    const int64_t limit = preroll ? std::min(preroll_duration, now - preroll_at_ + feed_lead) :
-        clock_ns_ + (paused_ || buffering_ ? 0 : now - clock_at_) + feed_lead;
+    // More scheduling headroom for the CineBeam's split-HLS PCM path.
+    // 550 ms of stereo S16LE/44.1 kHz is 97020 bytes, below the
+    // requested Starfish audio source buffer of 131072 bytes.
+    const bool cinebeam_hls = play_.encrypted && audio_enabled_ &&
+            (direct_mlhls_uri(play_.uri) ||
+             cinebeam_https_pcm(play_.uri,status_.codec,status_.container,
+                                status_.width,status_.height));
+    const int64_t lead = cinebeam_hls ? 550000000LL : feed_lead;
+    // Feed the reference pictures as well as the pictures at the target.
+    // The target is a native presentation gate, not a synthetic position.
+    const int64_t extra = preroll ? exact_target_ns_ : 0;
+    const int64_t limit = preroll ? extra + std::min(preroll_duration, now - preroll_at_ + lead) :
+        clock_ns_ + (paused_ || buffering_ ? 0 : now - clock_at_) + lead;
     const auto& packets = current_->segment.packets;
     std::array<bool, 2> retry{};
     for (unsigned count = 0; count < 24; ++count) {
@@ -554,12 +756,27 @@ void DirectBufferstream::feed_packets(int64_t now) {
         unsigned next = tracks_.size();
         for (unsigned kind = 0; kind < tracks_.size(); ++kind) {
             auto& track = tracks_[kind];
-            while (track.index < packets.size() && packets[track.index].video != (kind == Video))
-                ++track.index;
+            while (track.index < packets.size()) {
+                const auto& item=packets[track.index];
+                if (item.video != (kind == Video)) { ++track.index; continue; }
+                if (kind==Audio && exact_target_ns_>0) {
+                    const auto p=item.pts_ns-current_->decoder_origin_ns;
+                    // PCM is S16LE stereo, 44100 frames/s. Skip only samples
+                    // preceding the target, never a compressed video packet.
+                    if (p<exact_target_ns_ &&
+                        (exact_target_ns_-p)*44100 >= int64_t(item.data.size()/4)*second) {
+                        ++track.index; continue;
+                    }
+                }
+                break;
+            }
             if (retry[kind] || track.index == packets.size()) continue;
             const auto& packet = packets[track.index];
             if (packet.dts_ns - current_->decoder_origin_ns > limit) continue;
-            if (preroll && (track.accepted >= preroll_packets[kind] || packet.data.size() > preroll_bytes - preroll_bytes_))
+            const auto packet_cap=preroll_packets[kind]+unsigned(extra*60/second);
+            const auto byte_cap=preroll_bytes+(extra?8*1024*1024:0);
+            if (preroll && (track.accepted >= packet_cap || preroll_bytes_>=byte_cap ||
+                            packet.data.size() > byte_cap - preroll_bytes_))
                 continue;
             if (preroll && kind == Video && !track.attempts) { next = kind; break; }
             if (next == tracks_.size() || packets[tracks_[next].index].dts_ns > packet.dts_ns) next = kind;
@@ -567,10 +784,18 @@ void DirectBufferstream::feed_packets(int64_t now) {
         if (next == tracks_.size()) break;
         auto& track = tracks_[next];
         const auto& packet = packets[track.index];
-        const auto pts = packet.pts_ns - current_->decoder_origin_ns;
-        const auto dts = packet.dts_ns - current_->decoder_origin_ns;
+        auto pts = packet.pts_ns - current_->decoder_origin_ns;
+        auto dts = packet.dts_ns - current_->decoder_origin_ns;
+        size_t trim=0;
+        if (!packet.video && exact_target_ns_>pts && exact_target_ns_>0) {
+            const auto frames=( (exact_target_ns_-pts)*44100 + second-1 )/second;
+            trim=size_t(frames)*4;
+            if (trim>=packet.data.size()) { ++track.index; continue; }
+            const auto delta=frames*second/44100;
+            pts+=delta; dts+=delta;
+        }
         status_.stage = preroll ? DirectStage::Preroll : DirectStage::PacketFeed;
-        const auto result = media_.feed(packet.data.data(), packet.data.size(), pts, packet.video);
+        const auto result = media_.feed(packet.data.data()+trim, packet.data.size()-trim, pts, packet.video);
         ++track.attempts;
         if (result == FeedResult::Retry) ++track.retries;
         if (result == FeedResult::Error) ++track.rejected;
@@ -600,7 +825,8 @@ void DirectBufferstream::feed_packets(int64_t now) {
         track.max_pts = std::max(track.max_pts, pts);
         track.bytes += packet.data.size();
         if (preroll) preroll_bytes_ += packet.data.size();
-        track.buffered_until = std::max(track.buffered_until, std::max(pts, dts) + packet.duration_ns);
+        track.buffered_until = std::max(track.buffered_until, std::max(pts, dts) +
+            std::max<int64_t>(0,packet.duration_ns-int64_t(trim/4)*second/44100));
         track.last_pts = pts;
         track.last_dts = dts;
         track.last_accepted = last_feed_at_ = now;
@@ -634,6 +860,23 @@ void DirectBufferstream::set_paused(bool pause, DirectOrigin origin, int64_t now
 bool DirectBufferstream::control(const DirectCommand& command, int64_t now) {
     if (command.generation && command.generation!=play_.generation) return false;
     if (command.kind == DirectCommandKind::Pause || command.kind == DirectCommandKind::Resume) {
+        // On this firmware, the native Pause/Play cycle can leave PCM
+        // output distorted even while Feed continues to accept packets.
+        // Reuse the same-generation seek path, including the FCUP cache.
+        // Do not call Play on the old, paused decoder before releasing it.
+        if (command.kind == DirectCommandKind::Resume && paused_ && opened_ &&
+            presented_ && !eos_ && status_.state != DirectState::Error &&
+            play_.encrypted && audio_enabled_ &&
+            (direct_mlhls_uri(play_.uri) ||
+             cinebeam_https_pcm(play_.uri,status_.codec,status_.container,
+                                status_.width,status_.height))) {
+            const double target = seek_due_ ? seek_position_ : double(position_ns_ + clock_ns_) / second;
+            fprintf(stderr,"[cinebeam-resume] stage=decoder-restart generation=%llu decoder=%llu target=%.3f lead-ms=550\n",
+                    (unsigned long long)play_.generation,(unsigned long long)decoder_generation_,target);
+            paused_ = false;  // seek() copies this into start_paused.
+            pause_origin_ = DirectOrigin::None;
+            return seek(target, now);
+        }
         set_paused(command.kind == DirectCommandKind::Pause, command.origin, now);
         return true;
     }
@@ -673,7 +916,7 @@ void DirectBufferstream::update_snapshot(int64_t now) {
     status_.relay_failures = network_.failures;
     status_.duration = double(duration_ns_.load()) / second;
     if(status_.backend_loaded)
-        status_.position=std::min(status_.duration,double(position_ns_+clock_ns_)/second);
+        status_.position=std::min(status_.duration,double(position_ns_+(presented_?clock_ns_:exact_target_ns_))/second);
     else {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto target=seek_due_?seek_position_:initial_seek_set_?initial_seek_position_:
@@ -755,6 +998,7 @@ DirectSnapshot DirectBufferstream::tick(int64_t now) {
 #endif
             ++decoder_generation_;
             opened_=presented_=buffering_=eos_=false;
+            exact_target_ns_=0;
             tracks_={};
             preroll_bytes_=0;
             reported_frames_=1;
@@ -765,12 +1009,49 @@ DirectSnapshot DirectBufferstream::tick(int64_t now) {
                     (unsigned long long)status_.generation,(unsigned long long)decoder_generation_);
         }
     }
-    if (!opened_ && !more_available) status_.stage = download_stage_.load();
-    if (!opened_ && more_available) {
+    // take_next() has already moved the first job into current_ and
+    // notified the producer. Keep the existing single pending slot and
+    // wait for its next complete segment before opening this PCM decoder.
+    // At EOF (e.g. a seek into the final segment) one job is sufficient.
+    // The existing startup timeout and download-error path remain active.
+    const bool cinebeam_prefetch = !opened_ && more_available && current_ &&
+        play_.encrypted && current_->audio_enabled &&
+        cinebeam_https_pcm(play_.uri,current_->segment.video_codec_name,current_->segment.container,
+                           current_->segment.width,current_->segment.height);
+    const bool prefetch_wait = cinebeam_prefetch &&
+        segments_prepared_.load()<2 && !finished_.load();
+    if (!opened_ && (!more_available || prefetch_wait)) status_.stage = download_stage_.load();
+    if (!opened_ && more_available && !prefetch_wait) {
+        if (cinebeam_prefetch)
+            fprintf(stderr,"[cinebeam-prefetch] stage=start generation=%llu decoder=%llu prepared=%u eof=%d\n",
+                    (unsigned long long)play_.generation,(unsigned long long)decoder_generation_,
+                    segments_prepared_.load(),int(finished_.load()));
         status_.stage = DirectStage::BufferstreamLoad;
         status_.width = current_->segment.width;
         status_.height = current_->segment.height;
         position_ns_ = current_->position_ns;
+        exact_target_ns_=0;
+        // Only authenticated, unpaused seek/restart on the tested PCM paths.
+        const char* exact_env=std::getenv("UXAIR_CINEBEAM_EXACT_RESUME");
+        if (!exact_fallback_ && (!exact_env || strcmp(exact_env,"0")) && play_.encrypted &&
+            play_.origin==DirectOrigin::SenderSeek && play_.position_seconds &&
+            !paused_ && current_->audio_enabled &&
+            (direct_mlhls_uri(play_.uri) ||
+             cinebeam_https_pcm(play_.uri,current_->segment.video_codec_name,current_->segment.container,
+                                current_->segment.width,current_->segment.height))) {
+            const int64_t requested=int64_t(play_.position*second);
+            const int64_t offset=requested-position_ns_;
+            if (offset>0 && offset<=8*second && requested<current_->interval_end_ns &&
+                current_->segment.starts_with_idr)
+                exact_target_ns_=offset;
+        }
+#ifdef UXAIR_DIRECT_BUILD
+        media_.direct_decode_target(exact_target_ns_);
+#endif
+        if (exact_target_ns_)
+            fprintf(stderr,"[cinebeam-exact] stage=load base-ns=%lld target-ns=%lld offset-ns=%lld\n",
+                    (long long)position_ns_,(long long)(position_ns_+exact_target_ns_),
+                    (long long)exact_target_ns_);
         opened_interval_start_ns_ = current_->interval_start_ns;
         opened_interval_end_ns_ = current_->interval_end_ns;
 #ifdef UXAIR_DIRECT_BUILD
@@ -821,7 +1102,19 @@ DirectSnapshot DirectBufferstream::tick(int64_t now) {
     if (opened_ && more_available && !current_->decoder_boundary && (!paused_ || !presented_)) feed_packets(now);
     if (status_.state == DirectState::Error) { update_snapshot(now); return status_; }
 
-    if (opened_ && media_.ready && media_.playing && !presented_ && media_.frames && feeds_ready()) {
+    bool exact_ready=true;
+#ifdef UXAIR_DIRECT_BUILD
+    if (exact_target_ns_ && !presented_) {
+        const auto actual=media_.direct_frame_pts();
+        exact_ready=actual>=exact_target_ns_ && actual<=exact_target_ns_+second;
+        if (exact_ready && media_.ready && media_.playing && media_.frames && feeds_ready()) {
+            clock_ns_=actual;
+            fprintf(stderr,"[cinebeam-exact] stage=target-observed requested-ns=%lld observed-ns=%lld delta-ns=%lld\n",
+                    (long long)exact_target_ns_,(long long)actual,(long long)(actual-exact_target_ns_));
+        }
+    }
+#endif
+    if (opened_ && media_.ready && media_.playing && !presented_ && media_.frames && feeds_ready() && exact_ready) {
         presented_ = true;
         start_running(now);
         if (paused_) backend_pause(true,pause_origin_);
@@ -836,6 +1129,16 @@ DirectSnapshot DirectBufferstream::tick(int64_t now) {
     }
     startup_paused_ = paused_ && opened_ && !presented_ && media_.ready && feeds_ready();
     if (!presented_ && !startup_paused_ && now - opened_at_ > startup_timeout) {
+        if (exact_target_ns_ && !exact_fallback_) {
+            // Fail back once to the proven segment-boundary restart for
+            // this session if the legacy firmware does not honor the gate.
+            exact_fallback_=true;
+            const double target=play_.position;
+            fprintf(stderr,"[cinebeam-exact] stage=fallback reason=target-timeout target=%.3f\n",target);
+            seek(target,now);
+            update_snapshot(now);
+            return status_;
+        }
         const auto reason = startup_error();
         if (reason == DirectError::InitialFeedTimeout) status_.stage = DirectStage::Preroll;
         else if (reason == DirectError::LoadTimeout) status_.stage = DirectStage::AwaitLoad;
@@ -902,12 +1205,13 @@ DirectSnapshot DirectBufferstream::tick(int64_t now) {
     return status_;
 }
 
-bool DirectBufferstream::close() {
+bool DirectBufferstream::close(bool preserve_fcup) {
     cancelled_ = true;
     network_.cancel();
     if (session_) session_->cancel_fetch();
     slot_.notify_all();
     if (worker_.joinable()) worker_.join();
+    if(!preserve_fcup) fcup_manifests_.clear();
     network_.sender_manifest = {};
     network_.stop();
     session_ = nullptr;
@@ -916,6 +1220,7 @@ bool DirectBufferstream::close() {
     media_.close();
     opened_ = presented_ = paused_ = buffering_ = eos_ = false;
     startup_paused_ = false;
+    exact_target_ns_=0;
     tracks_ = {};
     preroll_bytes_ = 0;
     pause_origin_ = DirectOrigin::None;

@@ -111,10 +111,22 @@ static curl_socket_t open_socket(void *ctx,curlsocktype purpose,struct curl_sock
 }
 static int progress(void *ctx,curl_off_t,curl_off_t,curl_off_t,curl_off_t){return !static_cast<std::atomic<bool>*>(ctx)->load();}
 std::string HlsRelay::resolve(const std::string& base,const std::string& relative){
+    if(direct_mlhls_uri(relative)) return relative;
+    const bool virtual_base=direct_mlhls_uri(base);
+    if(virtual_base && direct_uri_valid(relative)) return relative;
+    // Resolve relative sender-owned paths without ever opening a local HTTP socket.
+    if(virtual_base && (relative.find(':')!=std::string::npos || relative.compare(0,2,"//")==0)) return {};
+    const std::string effective=virtual_base?"http"+base.substr(5):base;
     CURLU *u=curl_url();if(!u)return {};std::string out;
     const unsigned flags=direct_uri_valid(relative)?CURLU_PATH_AS_IS:0;
-    if(curl_url_set(u,CURLUPART_URL,base.c_str(),CURLU_PATH_AS_IS)==CURLUE_OK&&curl_url_set(u,CURLUPART_URL,relative.c_str(),flags)==CURLUE_OK){char *p=nullptr;if(curl_url_get(u,CURLUPART_URL,&p,0)==CURLUE_OK){out=p;curl_free(p);}}
-    curl_url_cleanup(u);return direct_uri_valid(out)?out:std::string();
+    if(curl_url_set(u,CURLUPART_URL,effective.c_str(),CURLU_PATH_AS_IS)==CURLUE_OK&&curl_url_set(u,CURLUPART_URL,relative.c_str(),flags)==CURLUE_OK){char *p=nullptr;if(curl_url_get(u,CURLUPART_URL,&p,0)==CURLUE_OK){out=p;curl_free(p);}}
+    curl_url_cleanup(u);
+    if(virtual_base) {
+        if(out.compare(0,17,"http://localhost/")!=0) return {};
+        out="mlhls"+out.substr(4);
+        return direct_mlhls_uri(out)?out:std::string();
+    }
+    return direct_uri_valid(out)?out:std::string();
 }
 
 static std::string http_origin(const std::string& uri) {
@@ -152,6 +164,21 @@ void HlsRelay::set_request_origin(const std::string& uri,uint64_t generation) {
 
 HlsFetch HlsRelay::fetch(const std::string& uri,size_t limit,bool manifest,HlsRange range,const char* role){
     HlsFetch result;std::string current=uri;const auto began=std::chrono::steady_clock::now();
+    if(direct_mlhls_uri(uri)) {
+        if(!manifest||range.length||!sender_manifest||!running_) {
+            trace("fcup-policy-denied",0);return result;
+        }
+        auto playlist=sender_manifest(uri);
+        ++requests;
+        if(!running_) {result.cancelled=true;return result;}
+        if(playlist.empty()||playlist.size()>std::min(limit,manifest_limit)) {
+            ++failures;trace("fcup-manifest-failed",0);return result;
+        }
+        result.status=result.http_status=200;result.url=uri;
+        result.type="application/vnd.apple.mpegurl";
+        result.data.swap(playlist);bytes+=result.data.size();
+        trace("fcup-manifest-ready",0,200);return result;
+    }
     if (range.length && (range.length>std::min(limit,segment_limit)||range.offset>uint64_t(INT64_MAX)-range.length)) {
         result.range_rejected=true; return result;
     }
@@ -189,6 +216,14 @@ HlsFetch HlsRelay::fetch(const std::string& uri,size_t limit,bool manifest,HlsRa
         curl_easy_setopt(curl,CURLOPT_NOPROGRESS,0L);curl_easy_setopt(curl,CURLOPT_XFERINFOFUNCTION,progress);curl_easy_setopt(curl,CURLOPT_XFERINFODATA,&running_);
         curl_easy_setopt(curl,CURLOPT_USERAGENT,"UxAir/1.4");
         auto code=curl_easy_perform(curl);long status=0;curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);
+        if(code!=CURLE_OK) {
+            double dns=0,connect=0,tls=0;
+            curl_easy_getinfo(curl,CURLINFO_NAMELOOKUP_TIME,&dns);
+            curl_easy_getinfo(curl,CURLINFO_CONNECT_TIME,&connect);
+            curl_easy_getinfo(curl,CURLINFO_APPCONNECT_TIME,&tls);
+            fprintf(stderr,"[cinebeam-net] code=%d dns-ms=%.0f connect-ms=%.0f tls-ms=%.0f bytes=%zu\n",
+                    int(code),dns*1000,connect*1000,tls*1000,buffer.data.size());
+        }
         result.http_status=int(status);
         char *location=nullptr,*type=nullptr;curl_easy_getinfo(curl,CURLINFO_REDIRECT_URL,&location);curl_easy_getinfo(curl,CURLINFO_CONTENT_TYPE,&type);
         std::string next=location?location:"";result.type=type?type:"application/octet-stream";

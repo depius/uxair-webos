@@ -55,6 +55,7 @@ public:
               const std::string& footer, const UiDialog *dialog = nullptr,
               const std::string& pin = std::string(), bool donation_open = false, const UiHistoryData *history = nullptr);
     void overlay(const std::vector<std::string>& lines, const std::string& pin = std::string());
+    void release_now_playing();
     bool now_playing(const NowPlayingView& view);   // true while the title scrolls (redraw often)
     void transparent();
     ~Shell();
