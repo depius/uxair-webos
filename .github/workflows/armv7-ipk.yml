@@ -154,6 +154,7 @@ jobs:
             asset='UxAir-1.3.0-webOS5plus-NDL-Beta.ipk'
           fi
           cp "dist/com.github.depius.uxair_1.3.0_arm-${{ matrix.platform }}.ipk" "dist/release-candidate/$asset"
+          python3 tools/homebrew-repo.py --media "${{ matrix.media }}" --ipk "dist/release-candidate/$asset" --asset "$asset" --out-dir dist/release-candidate
           cp dist/BUILD_COMMIT.txt dist/ELF_REPORT.txt dist/release-candidate/
           (cd dist/release-candidate && sha256sum *.ipk *.tar.gz 2>/dev/null > SHA256SUMS || sha256sum *.ipk > SHA256SUMS)
           (cd dist/release-candidate && sha256sum -c SHA256SUMS)

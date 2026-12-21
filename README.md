@@ -71,6 +71,15 @@ Launch with `ares-launch -d YOUR_TV com.github.depius.uxair`. Select UxAir from 
 
 [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop) also supports installing a local IPK. If its Homebrew preflight stalls on the B7, use the CLI path. The CLI was verified on the earlier B7 baseline. See the [installer investigation](docs/B7_BRANCH_FINAL_REVIEW.md).
 
+### Install with Homebrew Channel
+
+On a TV with [Homebrew Channel](https://github.com/webosbrew/webos-homebrew-channel), open **Settings → Extra repositories** and add the repository that matches your TV. Add only one: both packages share the app ID.
+
+- webOS 3–4 (Starfish, Stable): `https://depius.github.io/uxair-webos/starfish.json`
+- webOS 5+ (NDL, Public Beta): `https://depius.github.io/uxair-webos/ndl.json`
+
+UxAir then appears in the app list and installs the IPK from GitHub Releases after verifying its SHA-256. The same upgrade notes below apply.
+
 ### Upgrading UxAir
 
 Back up private state, then install over the existing app with the same backend and application ID. Uninstalling can delete app-local state. An NDL installation with legacy app-local identity and no var/lib state requires a reviewed migration to retain the existing keys.

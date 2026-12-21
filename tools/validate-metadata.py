@@ -125,6 +125,13 @@ def main():
         fail('Buy Me a Coffee icon must be a square 120x120 SDL bitmap')
     if not (ROOT / 'assets/bmc-icon-source.png').is_file():
         fail('missing original supplied Buy Me a Coffee artwork')
+    for media in ('starfish', 'ndl'):
+        package = json.loads((ROOT / f'homebrew/{media}.json').read_text())['packages'][0]
+        manifest = package['manifest']
+        if package['id'] != APP['id'] or manifest['id'] != APP['id'] or manifest['version'] != version:
+            fail(f'homebrew/{media}.json must describe {APP["id"]} {version}')
+        if f'/releases/download/v{version}/' not in manifest['ipkUrl']:
+            fail(f'homebrew/{media}.json must point to the v{version} release asset')
     print(f'PASS: {EXPECTED_NAME} {version} metadata is consistent')
 
 if __name__ == '__main__':

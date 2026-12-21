@@ -13,8 +13,9 @@ Version 1.3.0 combines [PR #14](https://github.com/depius/uxair-webos/pull/14) (
    - `UxAir-1.3.0-webOS5plus-NDL-Beta.ipk` (Public Beta / Experimental; no physical validation of this build)
    - `uxair-webos-1.3.0-source.tar.gz`
    - `SHA256SUMS`
+   - `uxair-starfish.manifest.json` and `uxair-ndl.manifest.json` (Homebrew Channel manifests from the candidates)
 
-5. Verify published release download URLs, checksum matches, README links and release notes. Preserve original contribution attribution. Keep the experimental Direct Video/HLS PR #9 out of the release.
+5. Verify published release download URLs, checksum matches, README links and release notes. Then copy the candidates' `homebrew-starfish.json` and `homebrew-ndl.json` to `homebrew/starfish.json` and `homebrew/ndl.json` on `main` by pull request. The merge runs `homebrew-pages.yml`, which publishes them to `https://depius.github.io/uxair-webos/`; Homebrew Channel users see the release only after that deployment. `tools/validate-metadata.py` fails while they describe another version. To regenerate from published IPKs, run `tools/homebrew-repo.py --media starfish|ndl --ipk FILE --asset NAME --out-dir DIR`. Preserve original contribution attribution. Keep the experimental Direct Video/HLS PR #9 out of the release.
 
 **Upgrade:** Back up private state and install the matching IPK in place. Avoid uninstalling the existing app because that may erase pairing identity, settings or history. NDL legacy state migration remains a separate concern.
 
