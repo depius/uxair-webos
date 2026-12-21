@@ -1,0 +1,28 @@
+{
+  "packages": [
+    {
+      "id": "com.github.depius.uxair",
+      "title": "UxAir (webOS 5+, Beta)",
+      "iconUri": "https://raw.githubusercontent.com/depius/uxair-webos/main/assets/uxair-icon-256.png",
+      "manifestUrl": "https://github.com/depius/uxair-webos/releases/latest/download/uxair-ndl.manifest.json",
+      "manifest": {
+        "id": "com.github.depius.uxair",
+        "version": "1.3.0",
+        "type": "native",
+        "title": "UxAir",
+        "appDescription": "AirPlay Receiver for webOS",
+        "iconUri": "https://raw.githubusercontent.com/depius/uxair-webos/main/assets/uxair-icon-256.png",
+        "sourceUrl": "https://github.com/depius/uxair-webos",
+        "rootRequired": false,
+        "ipkUrl": "https://github.com/depius/uxair-webos/releases/download/v1.3.0/UxAir-1.3.0-webOS5plus-NDL-Beta.ipk",
+        "ipkHash": {
+          "sha256": "61980e5f39456261e7bfaa7e593ab415d3fade97399661f5661352c123a806dd"
+        },
+        "ipkSize": 2773114
+      },
+      "category": "multimedia",
+      "pool": "main",
+      "shortDescription": "AirPlay receiver for webOS"
+    }
+  ]
+}
